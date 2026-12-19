@@ -78,7 +78,7 @@ function parseAmountInput(raw) {
 // حساب ضريبة ProBot الحقيقية (المبلغ مع الرسوم بحيث يغطي ضريبة 5% عند التحويل)
 function calculateProBotTax(amount) {
   const amt = BigInt(amount);
-  const total = (amt * 20n + 18n) / 19n; // يعادل Math.ceil((amount * 20) / 19) بدقة كاملة
+  const total = (amt * 20n + 18n) / 19n;
   return total.toString();
 }
 
@@ -94,7 +94,7 @@ client.on('messageCreate', async message => {
   const totalWithTax = calculateProBotTax(amount);
 
   await message.reply({
-    content: `💰 Your Tax: ${totalWithTax}`,
+    content: `> your tax \`${totalWithTax}\``,
     allowedMentions: { repliedUser: false }
   }).catch(err => console.error('Tax reply error:', err));
 });
