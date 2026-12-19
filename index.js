@@ -19,7 +19,7 @@ const {
   MessageFlags
 } = require('discord.js');
 
-const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583899305641508945';
+const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
 
 const SECTIONS = {
   discord_products: { label: 'منتجات الدسكورد', prefix: 'discord', isOrder: true },
@@ -44,10 +44,8 @@ const openTickets = new Map();
 // 🔔 نظام مراقبة الرومات (Auto Message System)
 // ═══════════════════════════════════════════════════════
 
-// رابط الصورة
 const AUTO_IMAGE_URL = 'https://cdn.discordapp.com/attachments/1582609424479027200/1583933757478412388/tmmm.webp';
 
-// رومات: صورة فقط بعد كل مسج (بدون مسح)
 const imageOnlyChannels = new Set([
   '1583607964240183437',
   '1583608002420932789',
@@ -60,7 +58,6 @@ const imageOnlyChannels = new Set([
   '1583594936022995005'
 ]);
 
-// رومات: مسح المسج + إعادة إرساله من البوت + صورة
 const deleteAndResendChannels = new Set([
   '1583608410417664174',
   '1583608482140262420',
@@ -68,45 +65,46 @@ const deleteAndResendChannels = new Set([
 ]);
 
 client.on('messageCreate', async (message) => {
-  // تجاهل رسائل البوتات
   if (message.author.bot) return;
 
   const channelId = message.channel.id;
 
-  // ─── المجموعة 1: صورة فقط بعد كل مسج (بدون مسح) ───
+  // المجموعة 1: صورة فقط بعد كل مسج (بدون مسح)
   if (imageOnlyChannels.has(channelId)) {
-    const embed = new EmbedBuilder().setImage(AUTO_IMAGE_URL);
-    await message.channel.send({ embeds: [embed] }).catch(console.error);
+    await message.channel.send({
+      files: [{ attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' }]
+    }).catch(console.error);
     return;
   }
 
-  // ─── المجموعة 2: مسح + إعادة إرسال من البوت + صورة ───
+  // المجموعة 2: مسح + إعادة إرسال من البوت + صورة
   if (deleteAndResendChannels.has(channelId)) {
-    const embed = new EmbedBuilder().setImage(AUTO_IMAGE_URL);
+    const sendOptions = {
+      files: [{ attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' }]
+    };
 
-    const sendOptions = { embeds: [embed] };
-
-    // الحفاظ على النص (بما فيه المنشنات)
     if (message.content && message.content.trim() !== '') {
       sendOptions.content = message.content;
     }
 
-    // الحفاظ على المرفقات (صور/ملفات)
     if (message.attachments.size > 0) {
-      sendOptions.files = message.attachments.map(a => a.url);
+      sendOptions.files = [
+        { attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' },
+        ...message.attachments.map(a => ({
+          attachment: a.url,
+          name: a.name
+        }))
+      ];
     }
 
-    // إرسال الرسالة من البوت
     await message.channel.send(sendOptions).catch(console.error);
-
-    // مسح رسالة العضو الأصلية
     await message.delete().catch(() => {});
     return;
   }
 });
 
 // ═══════════════════════════════════════════════════════
-// 📂 تحميل الأوامر
+// 📂 تحميل الأوامر (نظام التذاكر - لم يتغير)
 // ═══════════════════════════════════════════════════════
 
 function loadCommands() {
