@@ -24,6 +24,8 @@ const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
+const TAX_EMOJI_ID = '1583970404094054461';
+
 const AUTO_BANNER_URL =
   process.env.AUTO_BANNER_URL ||
   'https://media.discordapp.net/attachments/1582609424479027200/1583933757478412388/tmmm.webp?ex=6b2830c3&is=6b26df43&hm=d8dd60b4ecc7e5b2a18df8bb1e0a102a2d971d3f0aa57a3c0799f867325c6545&format=webp&width=1536&height=192';
@@ -131,6 +133,13 @@ const autoBannerCooldown = new Map();
 
 function rtl(text) {
   return `\u200F${String(text || '')}`;
+}
+
+function getTaxEmoji() {
+  const cached = client.emojis.cache.get(TAX_EMOJI_ID);
+  const name = cached?.name || 'tax';
+  const animated = cached?.animated ? 'a' : '';
+  return `<${animated}:${name}:${TAX_EMOJI_ID}>`;
 }
 
 function parseTaxAmount(raw) {
@@ -698,23 +707,15 @@ client.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author?.bot || message.webhookId) return;
 
-    // 1) حساب الضرائب التلقائي في الروم المحدد فقط
+    // 1) حساب الضرائب التلقائي في الروم المحدد فقط بالصيغة المطلوبة
     if (TAX_CHANNEL_IDS.has(message.channel.id)) {
       const amount = parseTaxAmount(message.content);
       if (amount !== null) {
         const tax = Math.ceil(amount * (0.05 / 0.95));
         const total = amount + tax;
+        const emoji = getTaxEmoji();
 
-        const taxEmbed = new EmbedBuilder()
-          .setColor(0x2b2d31)
-          .setTitle('حاسبة ضريبة ProBot — TM MARKET')
-          .addFields(
-            { name: 'المبلغ الأساسي', value: amount.toLocaleString('en-US'), inline: true },
-            { name: 'الضريبة', value: tax.toLocaleString('en-US'), inline: true },
-            { name: 'المبلغ الإجمالي للتحويل', value: total.toLocaleString('en-US'), inline: true }
-          );
-
-        await message.reply({ embeds: [taxEmbed] }).catch(() => {});
+        await message.reply({ content: `> ${emoji} your tax \`${total}\`` }).catch(() => {});
 
         if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
           await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
