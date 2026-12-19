@@ -17,7 +17,6 @@ const {
   TextInputStyle,
   ChannelType,
   PermissionsBitField,
-  AttachmentBuilder,
   MessageFlags
 } = require('discord.js');
 
@@ -172,14 +171,6 @@ function sanitizeChannelName(input, fallback = 'تذكرة') {
   return cleaned || fallback;
 }
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&')
-    .replace(/</g, '<')
-    .replace(/>/g, '>')
-    .replace(/"/g, '"');
-}
-
 async function isStaff(interaction) {
   const guild = interaction.guild;
   if (!guild) return false;
@@ -223,6 +214,12 @@ function buildTicketActionRow(channelId) {
     .setEmoji('🔒')
     .setStyle(ButtonStyle.Danger);
 
+  const addMemberButton = new ButtonBuilder()
+    .setCustomId('tm_add_member_modal')
+    .setLabel('إضافة عضو')
+    .setEmoji('➕')
+    .setStyle(ButtonStyle.Secondary);
+
   const closeReasonButton = new ButtonBuilder()
     .setCustomId('tm_close_ticket_modal')
     .setLabel('إغلاق مع سبب')
@@ -233,6 +230,7 @@ function buildTicketActionRow(channelId) {
     claimButton,
     renameButton,
     lockButton,
+    addMemberButton,
     closeReasonButton
   );
 }
@@ -272,21 +270,7 @@ function formatMessageEntry(message, liveState) {
   };
 }
 
-function buildTranscriptData(messages, meta, liveState) {
-  const sorted = [...messages].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  const imageUrls = [];
-
-  const entries = sorted.map((m) => {
-    const entry = formatMessageEntry(m, liveState);
-    for (const att of entry.attachments) {
-      if (att.isImage) imageUrls.push(att.url);
-    }
-    return entry;
-  });
-
-  const events = liveState?.events || [];
-  const deletions = liveState?.deletions || [];
-
+function buildPageEmbedsFromEntries(entries, events, deletions, meta, imageUrls) {
   const pages = [];
   let current = '';
 
@@ -302,10 +286,10 @@ function buildTranscriptData(messages, meta, liveState) {
     const attText = e.attachments.length
       ? '\n' + e.attachments.map((a) => rtl(`   📎 [${a.name}](${a.url})`)).join('\n')
       : '';
-    const editText = e.editHistory.length
+    const editText = e.editHistory?.length
       ? '\n' + rtl(`   ✏️ _تم التعديل (${e.editHistory.length}x) — السابق:_ ${e.editHistory[e.editHistory.length - 1].oldContent || '_بدون نص_'}`)
       : '';
-    const embText = e.embedsSummary.length
+    const embText = e.embedsSummary?.length
       ? '\n' + e.embedsSummary.map((em) => rtl(`   📦 Embed: ${em.title || em.description || 'محتوى'}`)).join('\n')
       : '';
 
@@ -350,7 +334,7 @@ function buildTranscriptData(messages, meta, liveState) {
     pages.push(current);
   }
 
-  const pageEmbeds = pages.map((text, index) => {
+  return pages.map((text, index) => {
     const emb = new EmbedBuilder()
       .setColor(0x1D6FE5)
       .setTitle(`سجل التذكرة • ${meta.channelName}`)
@@ -363,89 +347,23 @@ function buildTranscriptData(messages, meta, liveState) {
     }
     return emb;
   });
+}
 
-  const htmlMessages = entries
-    .map((e) => {
-      const imgs = e.attachments
-        .filter((a) => a.isImage)
-        .map(
-          (a) =>
-            `<div class="att"><a href="${escapeHtml(a.url)}" target="_blank"><img src="${escapeHtml(a.url)}" alt="${escapeHtml(a.name)}" /></a></div>`
-        )
-        .join('');
-      const files = e.attachments
-        .filter((a) => !a.isImage)
-        .map((a) => `<div class="file"><a href="${escapeHtml(a.url)}" target="_blank">${escapeHtml(a.name)}</a></div>`)
-        .join('');
-      const editsHtml = e.editHistory.length
-        ? `<div class="edits"><strong>تعديلات سابقة:</strong><ul>${e.editHistory
-            .map((ed) => `<li>[${escapeHtml(ed.time)}] ${escapeHtml(ed.oldContent || 'بدون نص')}</li>`)
-            .join('')}</ul></div>`
-        : '';
+function buildTranscriptData(messages, meta, liveState) {
+  const sorted = [...messages].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  const imageUrls = [];
 
-      return `
-        <div class="msg">
-          <div class="meta"><span class="author">${escapeHtml(e.author)}</span> <span class="time">${escapeHtml(e.time)}</span></div>
-          <div class="body">${escapeHtml(e.content) || '<em>بدون نص</em>'}</div>
-          ${imgs}${files}${editsHtml}
-        </div>`;
-    })
-    .join('\n');
+  const entries = sorted.map((m) => {
+    const entry = formatMessageEntry(m, liveState);
+    for (const att of entry.attachments) {
+      if (att.isImage) imageUrls.push(att.url);
+    }
+    return entry;
+  });
 
-  const htmlDeletions = deletions.length
-    ? `<h2>الرسائل المحذوفة</h2>` +
-      deletions
-        .map(
-          (d) =>
-            `<div class="msg del"><div class="meta"><span class="author">${escapeHtml(d.author)}</span> <span class="time">${escapeHtml(d.time)}</span></div><div class="body">${escapeHtml(d.content) || '<em>بدون نص</em>'}</div></div>`
-        )
-        .join('\n')
-    : '';
-
-  const htmlEvents = events.length
-    ? `<h2>سجل الأحداث</h2><ul>` +
-      events.map((ev) => `<li>[${escapeHtml(ev.time)}] ${escapeHtml(ev.text)}</li>`).join('\n') +
-      `</ul>`
-    : '';
-
-  const html = `<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="utf-8" />
-<title>سجل التذكرة - ${escapeHtml(meta.channelName)}</title>
-<style>
-  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
-  .card { max-width: 920px; margin: auto; background: #1e293b; border-radius: 12px; padding: 20px; }
-  h1 { margin: 0 0 12px; font-size: 20px; color: #60a5fa; }
-  h2 { margin: 24px 0 10px; font-size: 16px; color: #93c5fd; }
-  .info { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; color: #cbd5e1; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
-  .msg { background: #0f172a; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
-  .msg.del { border-right: 4px solid #ef4444; }
-  .meta { font-size: 12px; color: #94a3b8; margin-bottom: 6px; }
-  .author { font-weight: 700; color: #93c5fd; }
-  .body { white-space: pre-wrap; line-height: 1.6; }
-  .edits { margin-top: 8px; font-size: 12px; color: #fbbf24; }
-  .att img { max-width: 420px; max-height: 320px; border-radius: 8px; margin-top: 8px; display: block; }
-  .file a { color: #38bdf8; display: inline-block; margin-top: 6px; }
-</style>
-</head>
-<body>
-  <div class="card">
-    <h1>سجل التذكرة: ${escapeHtml(meta.channelName)} (${escapeHtml(meta.sectionLabel)})</h1>
-    <div class="info">
-      <div>صاحب التذكرة: <strong>${escapeHtml(meta.ownerId)}</strong></div>
-      <div>أغلقها: <strong>${escapeHtml(meta.closedById)}</strong></div>
-      <div>السبب: <strong>${escapeHtml(meta.reason || 'بدون سبب')}</strong></div>
-      <div>الرسائل: <strong>${entries.length}</strong></div>
-      <div>الصور: <strong>${imageUrls.length}</strong></div>
-      <div>المحذوفة: <strong>${deletions.length}</strong></div>
-    </div>
-    ${htmlMessages || '<p>لا توجد رسائل.</p>'}
-    ${htmlDeletions}
-    ${htmlEvents}
-  </div>
-</body>
-</html>`;
+  const events = liveState?.events || [];
+  const deletions = liveState?.deletions || [];
+  const pageEmbeds = buildPageEmbedsFromEntries(entries, events, deletions, meta, imageUrls);
 
   return {
     meta,
@@ -454,8 +372,7 @@ function buildTranscriptData(messages, meta, liveState) {
     deletions,
     pageEmbeds,
     imageUrls,
-    messageCount: entries.length,
-    htmlContent: html
+    messageCount: entries.length
   };
 }
 
@@ -467,8 +384,7 @@ async function saveTranscriptToDisk(transcriptId, payload) {
     entries: payload.entries,
     events: payload.events,
     deletions: payload.deletions,
-    imageUrls: payload.imageUrls,
-    htmlContent: payload.htmlContent
+    imageUrls: payload.imageUrls
   };
   await fsp.writeFile(filePath, JSON.stringify(serializable, null, 2), 'utf8');
 }
@@ -482,31 +398,16 @@ async function loadTranscriptEntry(transcriptId) {
     const raw = await fsp.readFile(filePath, 'utf8');
     const data = JSON.parse(raw);
 
-    const syntheticMessages = (data.entries || []).map((e) => ({
-      id: e.id,
-      createdTimestamp: Date.parse(e.time.replace(' ', 'T') + ':00Z') || Date.now(),
-      author: { tag: e.author, id: e.authorId },
-      content: e.content,
-      attachments: new Map((e.attachments || []).map((a, idx) => [String(idx), a])),
-      embeds: e.embedsSummary || []
-    }));
-
-    const editsMap = new Map();
-    for (const e of data.entries || []) {
-      if (e.editHistory?.length) editsMap.set(e.id, e.editHistory);
-    }
-
-    const rebuilt = buildTranscriptData(syntheticMessages, data.meta, {
-      events: data.events || [],
-      edits: editsMap,
-      deletions: data.deletions || []
-    });
+    const entries = data.entries || [];
+    const events = data.events || [];
+    const deletions = data.deletions || [];
+    const imageUrls = data.imageUrls || [];
+    const pageEmbeds = buildPageEmbedsFromEntries(entries, events, deletions, data.meta, imageUrls);
 
     const entry = {
       meta: data.meta,
-      pageEmbeds: rebuilt.pageEmbeds,
-      imageUrls: data.imageUrls || [],
-      htmlContent: data.htmlContent || rebuilt.htmlContent,
+      pageEmbeds,
+      imageUrls,
       page: 0
     };
     transcripts.set(transcriptId, entry);
@@ -676,7 +577,6 @@ async function closeAndLogTicket(interaction, reason) {
     meta,
     pageEmbeds: transcript.pageEmbeds,
     imageUrls: transcript.imageUrls,
-    htmlContent: transcript.htmlContent,
     page: 0
   });
   await saveTranscriptToDisk(transcriptId, transcript).catch((err) =>
@@ -1045,6 +945,32 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
+      if (interaction.customId === 'tm_add_member_modal') {
+        if (!staffAllowed) {
+          await interaction.reply({
+            content: 'إضافة عضو للتذكرة مخصصة للرتبة المحددة أو أصحاب الصلاحيات فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId('tm_add_member_submit')
+          .setTitle('إضافة عضو للتذكرة');
+
+        const memberInput = new TextInputBuilder()
+          .setCustomId('target_member_id')
+          .setLabel('اكتب ID العضو أو منشن (@user)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+          .setMaxLength(100)
+          .setPlaceholder('مثال: 123456789012345678 أو <@123456789012345678>');
+
+        modal.addComponents(new ActionRowBuilder().addComponents(memberInput));
+        await interaction.showModal(modal);
+        return;
+      }
+
       if (interaction.customId === 'tm_close_ticket_modal') {
         if (!staffAllowed) {
           await interaction.reply({
@@ -1089,6 +1015,53 @@ client.on('interactionCreate', async (interaction) => {
       );
       await interaction.reply({
         content: `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.`
+      });
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId === 'tm_add_member_submit') {
+      if (!(await isStaff(interaction))) {
+        await interaction.reply({
+          content: 'إضافة عضو للتذكرة مخصصة للرتبة المحددة أو أصحاب الصلاحيات فقط.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      const rawInput = interaction.fields.getTextInputValue('target_member_id')?.trim() || '';
+      const targetUserId = rawInput.match(/\d{15,20}/)?.[0];
+
+      if (!targetUserId) {
+        await interaction.reply({
+          content: 'الرجاء إدخال ID صحيح أو منشن للعضو.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+      if (!targetMember) {
+        await interaction.reply({
+          content: 'لم يتم العثور على هذا العضو داخل السيرفر.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      await interaction.channel.permissionOverwrites.edit(targetMember.id, {
+        ViewChannel: true,
+        SendMessages: true,
+        ReadMessageHistory: true,
+        AttachFiles: true
+      });
+
+      recordTicketEvent(
+        interaction.channel.id,
+        `تمت إضافة <@${targetMember.id}> إلى التذكرة بواسطة <@${interaction.user.id}>.`
+      );
+
+      await interaction.reply({
+        content: `تمت إضافة <@${targetMember.id}> إلى التذكرة بواسطة <@${interaction.user.id}>.`
       });
       return;
     }
