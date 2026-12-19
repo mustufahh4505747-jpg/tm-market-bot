@@ -35,31 +35,31 @@ module.exports = {
           label: 'منتجات الديسكورد',
           description: 'فتح تذكرة لمنتجات الديسكورد',
           value: 'discord_products',
-          emoji: '🎮'
+          emoji: '{ id: '1583908390235541684', name: 'discord_products', animated: true }'
         },
         {
           label: 'الاشتراكات',
           description: 'فتح تذكرة للاشتراكات',
           value: 'subscriptions',
-          emoji: '📦'
+          emoji: '{ id: '1583909596479619232', name: 'subscriptions', animated: false }'
         },
         {
           label: 'للصرف',
           description: 'فتح تذكرة لعمليات الصرف',
           value: 'exchange',
-          emoji: '💱'
+          emoji: '{ id: '1583909781515804722', name: 'exchange', animated: false }'
         },
         {
           label: 'الدعم الفني والاستفسار',
           description: 'استفسار أو مساعدة بخصوص الطلبات',
           value: 'support',
-          emoji: '💬'
+          emoji: '{ id: '1583909887107272938', name: 'support', animated: true }'
         },
         {
           label: 'تحديث القائمة',
           description: 'إعادة ضبط اختيار القائمة',
           value: 'reset_menu',
-          emoji: '🔄'
+          emoji: '{ id: '1583910296798367824', name: 'refresh', animated: false }'
         }
       );
 
