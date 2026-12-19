@@ -22,7 +22,7 @@ const {
 } = require('discord.js');
 
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
-const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
+const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '1583691518592421888';
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
@@ -134,6 +134,7 @@ const openTickets = new Map();
 const claimedTickets = new Map();
 const lockedTickets = new Set();
 const autoBannerCooldown = new Map();
+let commandsSynced = false;
 
 function rtl(text) {
   return `\u200F${String(text || '')}`;
@@ -224,6 +225,7 @@ function loadCommands() {
 }
 
 async function syncCommands(slashData) {
+  if (commandsSynced) return;
   const token = process.env.DISCORD_TOKEN;
   const clientId = process.env.CLIENT_ID || client.application?.id;
   if (!token || !clientId) return;
@@ -237,6 +239,7 @@ async function syncCommands(slashData) {
     } else {
       await rest.put(Routes.applicationCommands(clientId), { body: slashData });
     }
+    commandsSynced = true;
   } catch (err) {
     console.error('Command sync error:', err);
   }
@@ -637,7 +640,8 @@ async function sendTranscriptToOwnerDM(ownerId, meta, transcript) {
 
   try {
     await ownerUser.send({ embeds: [dmSummary] });
-    for (const emb of (transcript.pageEmbeds || []).slice(0, 5)) {
+    const pages = (transcript.pageEmbeds || []).filter(Boolean).slice(0, 5);
+    for (const emb of pages) {
       await ownerUser.send({ embeds: [emb] });
     }
     return true;
@@ -752,8 +756,9 @@ function safeFileName(name, index) {
 }
 
 async function downloadAttachmentsAsFiles(attachments) {
-  if (typeof fetch !== 'function') return [];
+  if (typeof fetch !== 'function') return { files: [], fallbackUrls: [] };
   const files = [];
+  const fallbackUrls = [];
   let idx = 0;
 
   for (const att of attachments.values()) {
@@ -761,16 +766,22 @@ async function downloadAttachmentsAsFiles(attachments) {
     if (!att?.url) continue;
     try {
       const response = await fetch(att.url);
-      if (!response.ok) continue;
+      if (!response.ok) {
+        fallbackUrls.push(att.url);
+        continue;
+      }
       const arrayBuffer = await response.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-      if (!buffer.length) continue;
+      if (!buffer.length) {
+        fallbackUrls.push(att.url);
+        continue;
+      }
       files.push(new AttachmentBuilder(buffer, { name: safeFileName(att.name, idx) }));
     } catch {
-      // تجاهل المرفق إذا تعذر تحميله
+      fallbackUrls.push(att.url);
     }
   }
-  return files;
+  return { files, fallbackUrls };
 }
 
 client.on('guildMemberAdd', async (member) => {
@@ -812,10 +823,11 @@ client.on('messageCreate', async (message) => {
     // 2) رومات إعادة النشر باسم وصورة العضو عبر Webhook مع كامل المرفقات والصور
     if (REPOST_WEBHOOK_CHANNEL_IDS.has(message.channel.id)) {
       const hook = await getOrCreateChannelWebhook(message.channel);
-      const files = await downloadAttachmentsAsFiles(message.attachments);
+      const { files, fallbackUrls } = await downloadAttachmentsAsFiles(message.attachments);
+      const contentParts = [message.content, ...fallbackUrls].filter(Boolean);
 
       const payload = {
-        content: message.content || undefined,
+        content: contentParts.length ? contentParts.join('\n') : undefined,
         username: message.member?.displayName || message.author.username,
         avatarURL: message.author.displayAvatarURL({ extension: 'png', size: 256 }),
         allowedMentions: { parse: ['users', 'roles'] }
@@ -902,10 +914,13 @@ client.on('channelDelete', (channel) => {
 
 const slashPayload = loadCommands();
 
-client.once('ready', async () => {
+async function handleBotReady() {
   console.log(`Logged in as ${client.user.tag}`);
   await syncCommands(slashPayload);
-});
+}
+
+client.once('clientReady', handleBotReady);
+client.once('ready', handleBotReady);
 
 client.on('interactionCreate', async (interaction) => {
   try {
