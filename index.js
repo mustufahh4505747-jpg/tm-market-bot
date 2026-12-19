@@ -38,6 +38,7 @@ const client = new Client({
 client.commands = new Collection();
 const transcripts = new Map();
 const openTickets = new Map();
+const claimedTickets = new Map();
 
 function loadCommands() {
   const commandsPath = path.join(__dirname, 'commands');
@@ -95,6 +96,26 @@ function isStaff(member) {
     .filter(Boolean);
 
   return staffRoleIds.some((roleId) => member.roles?.cache?.has(roleId));
+}
+
+function buildTicketActionRow(channelId) {
+  const claimerId = claimedTickets.get(channelId);
+  const claimButton = claimerId
+    ? new ButtonBuilder()
+        .setCustomId('tm_unclaim_ticket')
+        .setLabel('إلغاء الاستلام')
+        .setStyle(ButtonStyle.Primary)
+    : new ButtonBuilder()
+        .setCustomId('tm_claim_ticket')
+        .setLabel('استلام التذكرة')
+        .setStyle(ButtonStyle.Secondary);
+
+  const closeButton = new ButtonBuilder()
+    .setCustomId('tm_close_ticket_modal')
+    .setLabel('إغلاق التذكرة')
+    .setStyle(ButtonStyle.Danger);
+
+  return new ActionRowBuilder().addComponents(claimButton, closeButton);
 }
 
 function buildTranscriptPages(channel, messages, meta) {
@@ -231,21 +252,10 @@ client.on('interactionCreate', async (interaction) => {
         .setDescription(`مرحباً <@${interaction.user.id}>، تم فتح تذكرتك وسيقوم فريق **TM MARKET** بالرد عليك قريباً.`)
         .setTimestamp();
 
-      const actionRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('tm_claim_ticket')
-          .setLabel('استلام التذكرة')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId('tm_close_ticket_modal')
-          .setLabel('إغلاق التذكرة')
-          .setStyle(ButtonStyle.Danger)
-      );
-
       await ticketChannel.send({
         content: `<@${interaction.user.id}>`,
         embeds: [ticketEmbed],
-        components: [actionRow]
+        components: [buildTicketActionRow(ticketChannel.id)]
       });
 
       await interaction.reply({
@@ -264,7 +274,43 @@ client.on('interactionCreate', async (interaction) => {
           });
           return;
         }
+
+        const currentClaimer = claimedTickets.get(interaction.channel.id);
+        if (currentClaimer && currentClaimer !== interaction.user.id) {
+          await interaction.reply({
+            content: `هذه التذكرة مستلمة بالفعل بواسطة <@${currentClaimer}>.`,
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        claimedTickets.set(interaction.channel.id, interaction.user.id);
+        await interaction.message.edit({ components: [buildTicketActionRow(interaction.channel.id)] }).catch(() => {});
         await interaction.reply({ content: `تم استلام التذكرة بواسطة <@${interaction.user.id}>.` });
+        return;
+      }
+
+      if (interaction.customId === 'tm_unclaim_ticket') {
+        if (!isStaff(interaction.member)) {
+          await interaction.reply({
+            content: 'إلغاء الاستلام مخصص للإدارة والبائعين فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const currentClaimer = claimedTickets.get(interaction.channel.id);
+        if (currentClaimer && currentClaimer !== interaction.user.id && !interaction.member.permissions?.has(PermissionsBitField.Flags.Administrator)) {
+          await interaction.reply({
+            content: `فقط <@${currentClaimer}> أو الإدارة يمكنه إلغاء الاستلام.`,
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        claimedTickets.delete(interaction.channel.id);
+        await interaction.message.edit({ components: [buildTicketActionRow(interaction.channel.id)] }).catch(() => {});
+        await interaction.reply({ content: `تم إلغاء استلام التذكرة بواسطة <@${interaction.user.id}>.` });
         return;
       }
 
@@ -340,6 +386,7 @@ client.on('interactionCreate', async (interaction) => {
       if (keyMatch) {
         openTickets.delete(keyMatch[1]);
       }
+      claimedTickets.delete(channel.id);
 
       const fetched = await channel.messages.fetch({ limit: 100 }).catch(() => new Map());
       const sectionKey = sectionMatch?.[1] || 'support';
