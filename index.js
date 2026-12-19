@@ -24,6 +24,40 @@ const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
+const AUTO_BANNER_URL =
+  process.env.AUTO_BANNER_URL ||
+  'https://media.discordapp.net/attachments/1582609424479027200/1583933757478412388/tmmm.webp?ex=6b2830c3&is=6b26df43&hm=d8dd60b4ecc7e5b2a18df8bb1e0a102a2d971d3f0aa57a3c0799f867325c6545&format=webp&width=1536&height=192';
+
+const ORDER_BUTTON_URL = (process.env.ORDER_BUTTON_URL || '').trim();
+
+const AUTO_BANNER_CHANNEL_IDS = new Set([
+  '1583607964240183437',
+  '1583594118955929671',
+  '1583608002420932789',
+  '1583714092609441883',
+  '1583691518592421888',
+  '1583608447574999142',
+  '1583608482140262420',
+  '1583608517665755236',
+  '1583608558279196815',
+  '1583609939572555806',
+  '1583605564796043325',
+  '1583605660237692978',
+  '1583605716910997554',
+  '1583605752768233685',
+  '1583605787107008645',
+  '1583594936022995005',
+  '1583606319003336886',
+  '1583606497705988116',
+  '1583606938879524914'
+]);
+
+const REPOST_WEBHOOK_CHANNEL_IDS = new Set([
+  '1583608410417664174',
+  '1583962532497072249',
+  '1583963090909790351'
+]);
+
 const SECTIONS = {
   discord_products: {
     label: 'منتجات الدسكورد',
@@ -89,6 +123,7 @@ const liveTickets = new Map();
 const openTickets = new Map();
 const claimedTickets = new Map();
 const lockedTickets = new Set();
+const autoBannerCooldown = new Map();
 
 function rtl(text) {
   return `\u200F${String(text || '')}`;
@@ -283,7 +318,7 @@ function buildPageEmbedsFromEntries(entries, events, deletions, meta, imageUrls)
   ].join('\n');
 
   for (const e of entries) {
-    const attText = e.attachments.length
+    const attText = e.attachments?.length
       ? '\n' + e.attachments.map((a) => rtl(`   📎 [${a.name}](${a.url})`)).join('\n')
       : '';
     const editText = e.editHistory?.length
@@ -623,6 +658,66 @@ async function closeAndLogTicket(interaction, reason) {
   setTimeout(() => channel.delete().catch(() => {}), 2000);
 }
 
+async function getOrCreateChannelWebhook(channel) {
+  const hooks = await channel.fetchWebhooks().catch(() => null);
+  const existing = hooks?.find((h) => h.owner?.id === client.user.id && h.name === 'TM_Repost_Hook');
+  if (existing) return existing;
+  return channel.createWebhook({
+    name: 'TM_Repost_Hook',
+    avatar: client.user.displayAvatarURL()
+  });
+}
+
+client.on('messageCreate', async (message) => {
+  try {
+    if (!message.guild || message.author?.bot || message.webhookId) return;
+
+    // 1) رومات إعادة النشر باسم وصورة العضو عبر Webhook
+    if (REPOST_WEBHOOK_CHANNEL_IDS.has(message.channel.id)) {
+      const hook = await getOrCreateChannelWebhook(message.channel);
+      const attachmentLinks = [...message.attachments.values()].map((a) => a.url);
+      const combinedContent = [message.content, ...attachmentLinks].filter(Boolean).join('\n') || undefined;
+
+      const components = [];
+      if (ORDER_BUTTON_URL) {
+        components.push(
+          new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+              .setLabel('Order Now')
+              .setStyle(ButtonStyle.Link)
+              .setURL(ORDER_BUTTON_URL)
+          )
+        );
+      }
+
+      await message.delete().catch(() => {});
+      await hook.send({
+        content: combinedContent,
+        username: message.member?.displayName || message.author.username,
+        avatarURL: message.author.displayAvatarURL({ extension: 'png', size: 256 }),
+        components,
+        allowedMentions: { parse: ['users', 'roles'] }
+      });
+
+      if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
+        await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+      }
+      return;
+    }
+
+    // 2) رومات إرسال الصورة الدائمة بعد كل رسالة
+    if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
+      const lastSent = autoBannerCooldown.get(message.channel.id) || 0;
+      if (Date.now() - lastSent < 1200) return;
+      autoBannerCooldown.set(message.channel.id, Date.now());
+
+      await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+    }
+  } catch (err) {
+    console.error('Auto channel handler error:', err);
+  }
+});
+
 client.on('messageUpdate', (oldMessage, newMessage) => {
   if (!newMessage?.guildId || !liveTickets.has(newMessage.channelId)) return;
   if (oldMessage?.content === newMessage?.content) return;
@@ -667,7 +762,7 @@ client.on('channelDelete', (channel) => {
 
 const slashPayload = loadCommands();
 
-client.once('clientReady', async () => {
+client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   await syncCommands(slashPayload);
 });
