@@ -19,6 +19,7 @@ const {
 } = require('discord.js');
 
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
+const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 
 const SECTIONS = {
   discord_products: {
@@ -84,6 +85,14 @@ const openTickets = new Map();
 const claimedTickets = new Map();
 const lockedTickets = new Set();
 
+function getStaffRoleIds() {
+  const extraIds = (process.env.STAFF_ROLE_IDS || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return [...new Set([REQUIRED_STAFF_ROLE_ID, ...extraIds])];
+}
+
 function loadCommands() {
   const commandsPath = path.join(__dirname, 'commands');
   const commandFiles = fs.existsSync(commandsPath)
@@ -133,16 +142,20 @@ function sanitizeChannelName(input, fallback = 'تذكرة') {
   return cleaned || fallback;
 }
 
-function isStaff(member) {
+async function isStaff(interaction) {
+  const guild = interaction.guild;
+  if (!guild) return false;
+
+  const member =
+    interaction.member && interaction.member.roles
+      ? interaction.member
+      : await guild.members.fetch(interaction.user.id).catch(() => null);
+
   if (!member) return false;
   if (member.permissions?.has(PermissionsBitField.Flags.Administrator)) return true;
   if (member.permissions?.has(PermissionsBitField.Flags.ManageChannels)) return true;
 
-  const staffRoleIds = (process.env.STAFF_ROLE_IDS || '')
-    .split(',')
-    .map((id) => id.trim())
-    .filter(Boolean);
-
+  const staffRoleIds = getStaffRoleIds();
   return staffRoleIds.some((roleId) => member.roles?.cache?.has(roleId));
 }
 
@@ -186,8 +199,17 @@ function buildTicketActionRow(channelId) {
   );
 }
 
+function splitLongLine(line, maxLen = 1750) {
+  if (line.length <= maxLen) return [line];
+  const parts = [];
+  for (let i = 0; i < line.length; i += maxLen) {
+    parts.push(line.slice(i, i + maxLen));
+  }
+  return parts;
+}
+
 function buildTranscriptPages(messages, meta) {
-  const lines = messages
+  const rawLines = messages
     .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
     .map((m) => {
       const time = new Date(m.createdTimestamp).toISOString().replace('T', ' ').slice(0, 16);
@@ -195,9 +217,13 @@ function buildTranscriptPages(messages, meta) {
       return `[${time}] ${m.author?.tag || 'Unknown'}: ${content}`;
     });
 
+  const lines = (rawLines.length ? rawLines : ['لا توجد رسائل مسجلة في هذه التذكرة.']).flatMap((l) =>
+    splitLongLine(l)
+  );
+
   const chunks = [];
   let current = '';
-  for (const line of lines.length ? lines : ['لا توجد رسائل مسجلة في هذه التذكرة.']) {
+  for (const line of lines) {
     if ((current + '\n' + line).length > 1800) {
       chunks.push(current);
       current = line;
@@ -240,10 +266,12 @@ async function updateTicketStatusEmbed(message, channelId) {
     { name: 'المستلم', value: claimerText, inline: true }
   );
 
-  await message.edit({
-    embeds: [updatedEmbed],
-    components: [buildTicketActionRow(channelId)]
-  }).catch(() => {});
+  await message
+    .edit({
+      embeds: [updatedEmbed],
+      components: [buildTicketActionRow(channelId)]
+    })
+    .catch(() => {});
 }
 
 async function closeAndLogTicket(interaction, reason) {
@@ -302,6 +330,16 @@ async function closeAndLogTicket(interaction, reason) {
   setTimeout(() => channel.delete().catch(() => {}), 2000);
 }
 
+client.on('channelDelete', (channel) => {
+  claimedTickets.delete(channel.id);
+  lockedTickets.delete(channel.id);
+  const topic = channel.topic || '';
+  const keyMatch = topic.match(/key:([^|]+)/);
+  if (keyMatch) {
+    openTickets.delete(keyMatch[1]);
+  }
+});
+
 const slashPayload = loadCommands();
 
 client.once('clientReady', async () => {
@@ -335,17 +373,22 @@ client.on('interactionCreate', async (interaction) => {
       const userKey = `${interaction.guild.id}:${interaction.user.id}:${choice}`;
       if (section.isOrder && openTickets.has(userKey)) {
         const existingChannelId = openTickets.get(userKey);
-        await interaction.reply({
-          content: `لديك تذكرة مفتوحة بالفعل في هذا القسم: <#${existingChannelId}>`,
-          flags: MessageFlags.Ephemeral
-        });
-        return;
+        const existingChannel = await interaction.guild.channels.fetch(existingChannelId).catch(() => null);
+        if (existingChannel) {
+          await interaction.reply({
+            content: `لديك تذكرة مفتوحة بالفعل في هذا القسم: <#${existingChannelId}>`,
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+        openTickets.delete(userKey);
       }
 
       const parentId = process.env.TICKET_CATEGORY_ID || interaction.channel.parentId || null;
       const userPart = sanitizeChannelName(interaction.user.username, 'عضو');
       const channelName = sanitizeChannelName(`${section.prefix}-${userPart}`, section.prefix);
       const topic = `owner:${interaction.user.id}|section:${choice}|key:${userKey}`;
+      const staffRoleIds = getStaffRoleIds();
 
       const overwrites = [
         { id: interaction.guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
@@ -367,11 +410,6 @@ client.on('interactionCreate', async (interaction) => {
           ]
         }
       ];
-
-      const staffRoleIds = (process.env.STAFF_ROLE_IDS || '')
-        .split(',')
-        .map((id) => id.trim())
-        .filter(Boolean);
 
       for (const roleId of staffRoleIds) {
         overwrites.push({
@@ -437,10 +475,12 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (interaction.isButton()) {
+      const staffAllowed = await isStaff(interaction);
+
       if (interaction.customId === 'tm_claim_ticket') {
-        if (!isStaff(interaction.member)) {
+        if (!staffAllowed) {
           await interaction.reply({
-            content: 'استلام التذكرة مخصص للإدارة والبائعين فقط.',
+            content: 'استلام التذكرة مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -462,20 +502,18 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'tm_unclaim_ticket') {
-        if (!isStaff(interaction.member)) {
+        if (!staffAllowed) {
           await interaction.reply({
-            content: 'إلغاء الاستلام مخصص للإدارة والبائعين فقط.',
+            content: 'إلغاء الاستلام مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
             flags: MessageFlags.Ephemeral
           });
           return;
         }
 
         const currentClaimer = claimedTickets.get(interaction.channel.id);
-        if (
-          currentClaimer &&
-          currentClaimer !== interaction.user.id &&
-          !interaction.member.permissions?.has(PermissionsBitField.Flags.Administrator)
-        ) {
+        const member = interaction.member;
+        const isAdmin = Boolean(member?.permissions?.has?.(PermissionsBitField.Flags.Administrator));
+        if (currentClaimer && currentClaimer !== interaction.user.id && !isAdmin) {
           await interaction.reply({
             content: `فقط <@${currentClaimer}> أو الإدارة يمكنه إلغاء الاستلام.`,
             flags: MessageFlags.Ephemeral
@@ -490,9 +528,9 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'tm_rename_ticket_modal') {
-        if (!isStaff(interaction.member)) {
+        if (!staffAllowed) {
           await interaction.reply({
-            content: 'إعادة تسمية التذكرة مخصصة للإدارة والبائعين فقط.',
+            content: 'إعادة تسمية التذكرة مخصصة للرتبة المحددة أو أصحاب الصلاحيات فقط.',
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -516,9 +554,9 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'tm_lock_ticket') {
-        if (!isStaff(interaction.member)) {
+        if (!staffAllowed) {
           await interaction.reply({
-            content: 'إغلاق التذكرة مخصص للإدارة والبائعين فقط.',
+            content: 'إغلاق التذكرة مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -529,9 +567,9 @@ client.on('interactionCreate', async (interaction) => {
         const isLocked = lockedTickets.has(interaction.channel.id);
 
         if (ownerId) {
-          await interaction.channel.permissionOverwrites.edit(ownerId, {
-            SendMessages: isLocked
-          }).catch(() => {});
+          await interaction.channel.permissionOverwrites
+            .edit(ownerId, { SendMessages: isLocked })
+            .catch(() => {});
         }
 
         if (isLocked) {
@@ -547,9 +585,9 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'tm_close_ticket_modal') {
-        if (!isStaff(interaction.member)) {
+        if (!staffAllowed) {
           await interaction.reply({
-            content: 'إغلاق التذكرة مخصص للإدارة والبائعين فقط.',
+            content: 'إغلاق التذكرة مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -579,9 +617,10 @@ client.on('interactionCreate', async (interaction) => {
           return;
         }
 
-        entry.page = dir === 'prev'
-          ? Math.max(0, entry.page - 1)
-          : Math.min(entry.pages.length - 1, entry.page + 1);
+        entry.page =
+          dir === 'prev'
+            ? Math.max(0, entry.page - 1)
+            : Math.min(entry.pages.length - 1, entry.page + 1);
 
         const navRow = new ActionRowBuilder().addComponents(
           new ButtonBuilder()
@@ -602,9 +641,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (interaction.isModalSubmit() && interaction.customId === 'tm_rename_ticket_submit') {
-      if (!isStaff(interaction.member)) {
+      if (!(await isStaff(interaction))) {
         await interaction.reply({
-          content: 'إعادة تسمية التذكرة مخصصة للإدارة والبائعين فقط.',
+          content: 'إعادة تسمية التذكرة مخصصة للرتبة المحددة أو أصحاب الصلاحيات فقط.',
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -613,14 +652,16 @@ client.on('interactionCreate', async (interaction) => {
       const rawName = interaction.fields.getTextInputValue('new_ticket_name');
       const finalName = sanitizeChannelName(rawName, 'تذكرة');
       await interaction.channel.setName(finalName);
-      await interaction.reply({ content: `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.` });
+      await interaction.reply({
+        content: `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.`
+      });
       return;
     }
 
     if (interaction.isModalSubmit() && interaction.customId === 'tm_close_ticket_submit') {
-      if (!isStaff(interaction.member)) {
+      if (!(await isStaff(interaction))) {
         await interaction.reply({
-          content: 'إغلاق التذكرة مخصص للإدارة والبائعين فقط.',
+          content: 'إغلاق التذكرة مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -632,7 +673,9 @@ client.on('interactionCreate', async (interaction) => {
   } catch (err) {
     console.error('Interaction error:', err);
     if (!interaction.replied && !interaction.deferred) {
-      await interaction.reply({ content: 'حدث خطأ أثناء تنفيذ العملية.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      await interaction
+        .reply({ content: 'حدث خطأ أثناء تنفيذ العملية.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
     }
   }
 });
