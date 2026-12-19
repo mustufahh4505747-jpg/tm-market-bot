@@ -11,6 +11,7 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  AttachmentBuilder,
   MessageFlags,
   Events
 } = require('discord.js');
@@ -28,9 +29,13 @@ client.commands = new Collection();
 const commandsPath = path.join(__dirname, 'commands');
 if (fs.existsSync(commandsPath)) {
   for (const file of fs.readdirSync(commandsPath).filter(f => f.endsWith('.js'))) {
-    const command = require(path.join(commandsPath, file));
-    if (command?.data?.name) {
-      client.commands.set(command.data.name, command);
+    try {
+      const command = require(path.join(commandsPath, file));
+      if (command?.data?.name && typeof command.execute === 'function') {
+        client.commands.set(command.data.name, command);
+      }
+    } catch (err) {
+      console.error(`Failed loading command ${file}:`, err);
     }
   }
 }
@@ -42,6 +47,16 @@ const CATEGORY_MAP = {
   exchange: { slug: 'صرف', title: 'صرف' },
   support: { slug: 'دعم-فني', title: 'دعم فني' }
 };
+
+const transcriptCache = new Map();
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&')
+    .replace(/</g, '<')
+    .replace(/>/g, '>')
+    .replace(/"/g, '"');
+}
 
 function cleanChannelName(input) {
   const cleaned = String(input || '')
@@ -56,10 +71,10 @@ function cleanChannelName(input) {
 }
 
 async function resolveGuildMember(interaction) {
+  if (!interaction.guild) return null;
   if (interaction.member && interaction.member.roles?.cache) {
     return interaction.member;
   }
-  if (!interaction.guild) return null;
   return interaction.guild.members.fetch(interaction.user.id).catch(() => null);
 }
 
@@ -139,7 +154,54 @@ function buildControlRows(claimedById = null) {
   return [row1, row2];
 }
 
+function buildHtmlTranscript(channel, messages, meta) {
+  const sorted = [...messages.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  const rows = sorted.map(msg => {
+    const time = new Date(msg.createdTimestamp).toLocaleString('ar-IQ');
+    const author = escapeHtml(msg.author?.tag || 'Unknown');
+    const content = escapeHtml(msg.content || '[مرفق / Embed]');
+    const attachments = msg.attachments?.size
+      ? `<div class="att">${[...msg.attachments.values()]
+          .map(a => `<a href="${escapeHtml(a.url)}">${escapeHtml(a.name)}</a>`)
+          .join(' | ')}</div>`
+      : '';
+
+    return `
+      <div class="msg">
+        <div class="meta"><strong>${author}</strong> <span>${escapeHtml(time)}</span></div>
+        <div class="body">${content}</div>
+        ${attachments}
+      </div>
+    `;
+  }).join('\n');
+
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<title>Ticket Log - ${escapeHtml(channel.name)}</title>
+<style>
+  body { font-family: Tahoma, Arial, sans-serif; background: #1e1f22; color: #f2f3f5; margin: 0; padding: 24px; }
+  .header { background: #2b2d31; padding: 16px; border-radius: 10px; margin-bottom: 18px; border: 1px solid #3f4147; }
+  .msg { background: #2b2d31; padding: 12px 14px; border-radius: 8px; margin-bottom: 10px; border-right: 3px solid #5865f2; }
+  .meta { font-size: 12px; color: #b5bac1; margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .body { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+  .att { margin-top: 6px; font-size: 12px; }
+  .att a { color: #00a8fc; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <h2>Ticket Log: #${escapeHtml(channel.name)}</h2>
+    <div>القسم: ${escapeHtml(meta.categoryTitle)} | السبب: ${escapeHtml(meta.reason)}</div>
+  </div>
+  ${rows || '<div class="msg">لا توجد رسائل مسجلة.</div>'}
+</body>
+</html>`;
+}
+
 async function findExistingOrderTicket(guild, userId) {
+  if (!guild) return null;
   const cached = guild.channels.cache.filter(ch => ch && ch.type === ChannelType.GuildText);
   const pool = cached.size > 0 ? cached : await guild.channels.fetch().catch(() => new Collection());
 
@@ -153,8 +215,8 @@ async function findExistingOrderTicket(guild, userId) {
   return null;
 }
 
-async function sendTicketLog(guild, payload) {
-  if (!TICKET_LOG_CHANNEL_ID) return;
+async function sendTicketLog(guild, channel, messages, payload) {
+  if (!TICKET_LOG_CHANNEL_ID || !guild) return;
   try {
     const logChannel =
       guild.channels.cache.get(TICKET_LOG_CHANNEL_ID) ||
@@ -162,9 +224,32 @@ async function sendTicketLog(guild, payload) {
 
     if (!logChannel || logChannel.type !== ChannelType.GuildText) return;
 
+    const transcriptId = `${channel.id}-${Date.now()}`;
+    const sorted = [...messages.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+    const previewLines = sorted.slice(-25).map(m => {
+      const time = new Date(m.createdTimestamp).toLocaleTimeString('ar-IQ', {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      return `[${time}] ${m.author?.username || 'User'}: ${m.content || '[مرفق/Embed]'}`;
+    });
+
+    transcriptCache.set(transcriptId, {
+      channelName: channel.name,
+      categoryTitle: payload.categoryTitle,
+      reason: payload.reason,
+      lines: previewLines
+    });
+    setTimeout(() => transcriptCache.delete(transcriptId), 1000 * 60 * 60 * 24);
+
+    const html = buildHtmlTranscript(channel, messages, payload);
+    const file = new AttachmentBuilder(Buffer.from(html, 'utf8'), {
+      name: `ticket-log-${cleanChannelName(channel.name)}.html`
+    });
+
     const embed = new EmbedBuilder()
       .setColor(0xED4245)
-      .setTitle('📁 سجل إغلاق تذكرة')
+      .setTitle('📁 Ticket Log — سجل إغلاق تذكرة')
       .addFields(
         { name: 'اسم التذكرة', value: `\`${payload.channelName}\``, inline: true },
         { name: 'القسم', value: payload.categoryTitle, inline: true },
@@ -177,10 +262,21 @@ async function sendTicketLog(guild, payload) {
           inline: false
         }
       )
-      .setFooter({ text: `TM MARKET • Ticket Log • ${payload.messagesCount} رسالة أخيرة` })
+      .setFooter({ text: `TM MARKET • Ticket Log • ${messages.size} رسالة` })
       .setTimestamp();
 
-    await logChannel.send({ embeds: [embed] });
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`tm_view_log_${transcriptId}`)
+        .setLabel('View Ticket Log')
+        .setStyle(ButtonStyle.Primary)
+    );
+
+    await logChannel.send({
+      embeds: [embed],
+      files: [file],
+      components: [row]
+    });
   } catch (err) {
     console.error('Ticket log error:', err);
   }
@@ -293,6 +389,33 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (interaction.isButton()) {
+      if (interaction.customId.startsWith('tm_view_log_')) {
+        const transcriptId = interaction.customId.replace('tm_view_log_', '');
+        const data = transcriptCache.get(transcriptId);
+
+        if (!data) {
+          await interaction.reply({
+            content: 'انتهت صلاحية العرض السريع؛ افتح ملف HTML المرفق في نفس الرسالة.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const text = data.lines.join('\n').slice(0, 3800) || 'لا توجد رسائل.';
+        const previewEmbed = new EmbedBuilder()
+          .setColor(0x5865F2)
+          .setTitle(`Ticket Log — #${data.channelName}`)
+          .setDescription(
+            `**القسم:** ${data.categoryTitle}\n**السبب:** ${data.reason}\n\n\`\`\`text\n${text}\n\`\`\``
+          );
+
+        await interaction.reply({
+          embeds: [previewEmbed],
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
       const channel = interaction.channel;
       if (!channel || channel.type !== ChannelType.GuildText) return;
 
@@ -311,13 +434,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         claimedById = interaction.user.id;
-        await channel.setTopic(
-          `owner:${ownerId || '0'}|category:${categoryKey}|claimed:${claimedById}|opened:${openedAtUnix}`
-        );
-        await interaction.message.edit({
-          embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, claimedById)],
-          components: buildControlRows(claimedById)
-        });
+        await channel
+          .setTopic(`owner:${ownerId || '0'}|category:${categoryKey}|claimed:${claimedById}|opened:${openedAtUnix}`)
+          .catch(() => {});
+        await interaction.message
+          .edit({
+            embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, claimedById)],
+            components: buildControlRows(claimedById)
+          })
+          .catch(() => {});
         await interaction.reply({ content: 'تم استلام التذكرة.', flags: MessageFlags.Ephemeral });
         return;
       }
@@ -331,13 +456,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         claimedById = null;
-        await channel.setTopic(
-          `owner:${ownerId || '0'}|category:${categoryKey}|claimed:none|opened:${openedAtUnix}`
-        );
-        await interaction.message.edit({
-          embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, null)],
-          components: buildControlRows(null)
-        });
+        await channel
+          .setTopic(`owner:${ownerId || '0'}|category:${categoryKey}|claimed:none|opened:${openedAtUnix}`)
+          .catch(() => {});
+        await interaction.message
+          .edit({
+            embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, null)],
+            components: buildControlRows(null)
+          })
+          .catch(() => {});
         await interaction.reply({ content: 'تم إلغاء الاستلام.', flags: MessageFlags.Ephemeral });
         return;
       }
@@ -422,29 +549,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const parsed = parseTicketTopic(channel.topic);
       const categoryTitle = (CATEGORY_MAP[parsed.categoryKey] || { title: 'طلب' }).title;
 
-      let messagesCount = 0;
-      try {
-        const fetched = await channel.messages.fetch({ limit: 50 });
-        messagesCount = fetched.size;
-      } catch (_) {}
+      const messages = await channel.messages.fetch({ limit: 100 }).catch(() => new Collection());
 
       await interaction.reply({
-        content: `تم تأكيد الإغلاق (**السبب:** ${reason}). سيتم حذف التذكرة خلال 3 ثوانٍ...`
+        content: `تم تأكيد الإغلاق (**السبب:** ${reason}). جاري حفظ اللوق وحذف التذكرة...`
       });
 
-      await sendTicketLog(interaction.guild, {
-        channelName: channel.name,
-        categoryTitle,
+      await sendTicketLog(interaction.guild, channel, messages, {
         ownerId: parsed.ownerId,
         closedById: interaction.user.id,
         reason,
         openedAtUnix: parsed.openedAtUnix,
-        messagesCount
+        categoryTitle
       });
 
-      setTimeout(() => {
-        channel.delete().catch(() => {});
-      }, 3000);
+      await channel.delete().catch(() => {});
     }
   } catch (err) {
     console.error('Interaction error:', err);
