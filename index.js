@@ -1,4 +1,5 @@
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const {
   Client,
@@ -15,11 +16,13 @@ const {
   TextInputStyle,
   ChannelType,
   PermissionsBitField,
+  AttachmentBuilder,
   MessageFlags
 } = require('discord.js');
 
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
+const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
 const SECTIONS = {
   discord_products: {
@@ -81,9 +84,30 @@ const client = new Client({
 
 client.commands = new Collection();
 const transcripts = new Map();
+const liveTickets = new Map(); // channelId -> { events: [], edited: Map, deleted: [] }
 const openTickets = new Map();
 const claimedTickets = new Map();
 const lockedTickets = new Set();
+
+function ensureTicketState(channelId) {
+  if (!liveTickets.has(channelId)) {
+    liveTickets.set(channelId, {
+      events: [],
+      edits: new Map(),
+      deletions: []
+    });
+  }
+  return liveTickets.get(channelId);
+}
+
+function recordTicketEvent(channelId, text) {
+  if (!channelId) return;
+  const state = ensureTicketState(channelId);
+  state.events.push({
+    time: new Date().toISOString().replace('T', ' ').slice(0, 16),
+    text
+  });
+}
 
 function getStaffRoleIds() {
   const extraIds = (process.env.STAFF_ROLE_IDS || '')
@@ -140,6 +164,14 @@ function sanitizeChannelName(input, fallback = 'تذكرة') {
     .replace(/^-+|-+$/g, '')
     .slice(0, 90);
   return cleaned || fallback;
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&')
+    .replace(/</g, '<')
+    .replace(/>/g, '>')
+    .replace(/"/g, '"');
 }
 
 async function isStaff(interaction) {
@@ -199,53 +231,281 @@ function buildTicketActionRow(channelId) {
   );
 }
 
-function splitLongLine(line, maxLen = 1750) {
-  if (line.length <= maxLen) return [line];
-  const parts = [];
-  for (let i = 0; i < line.length; i += maxLen) {
-    parts.push(line.slice(i, i + maxLen));
-  }
-  return parts;
+function formatMessageEntry(message, liveState) {
+  const time = new Date(message.createdTimestamp).toISOString().replace('T', ' ').slice(0, 16);
+  const author = message.author?.tag || 'Unknown';
+  const authorId = message.author?.id || 'unknown';
+  const content = message.content || '';
+  const attachments = [...(message.attachments?.values() || [])].map((att) => ({
+    url: att.url,
+    name: att.name || 'attachment',
+    isImage: Boolean(att.contentType?.startsWith('image/')) || /\.(png|jpe?g|gif|webp)$/i.test(att.url)
+  }));
+
+  const embedsSummary = (message.embeds || []).map((emb) => ({
+    title: emb.title || '',
+    description: emb.description || ''
+  }));
+
+  const editHistory = liveState?.edits?.get(message.id) || [];
+
+  return {
+    id: message.id,
+    time,
+    author,
+    authorId,
+    content,
+    attachments,
+    embedsSummary,
+    editHistory
+  };
 }
 
-function buildTranscriptPages(messages, meta) {
-  const rawLines = messages
-    .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
-    .map((m) => {
-      const time = new Date(m.createdTimestamp).toISOString().replace('T', ' ').slice(0, 16);
-      const content = m.content || (m.attachments?.size ? '[مرفق]' : '[Embed]');
-      return `[${time}] ${m.author?.tag || 'Unknown'}: ${content}`;
-    });
+function buildTranscriptData(messages, meta, liveState) {
+  const sorted = [...messages].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  const imageUrls = [];
 
-  const lines = (rawLines.length ? rawLines : ['لا توجد رسائل مسجلة في هذه التذكرة.']).flatMap((l) =>
-    splitLongLine(l)
-  );
+  const entries = sorted.map((m) => {
+    const entry = formatMessageEntry(m, liveState);
+    for (const att of entry.attachments) {
+      if (att.isImage) imageUrls.push(att.url);
+    }
+    return entry;
+  });
 
-  const chunks = [];
+  const events = liveState?.events || [];
+  const deletions = liveState?.deletions || [];
+
+  // صفحات نصية للعرض داخل ديسكورد عند الضغط على View Log
+  const pages = [];
   let current = '';
-  for (const line of lines) {
-    if ((current + '\n' + line).length > 1800) {
-      chunks.push(current);
+
+  const headerBlock = [
+    `📌 **القسم:** ${meta.sectionLabel}`,
+    `👤 **صاحب التذكرة:** <@${meta.ownerId}>`,
+    `🔒 **أغلقها:** <@${meta.closedById}>`,
+    `📝 **السبب:** ${meta.reason || 'بدون سبب'}`,
+    `💬 **الرسائل:** ${entries.length} | 🖼 **الصور:** ${imageUrls.length} | 🗑 **المحذوفة:** ${deletions.length}`
+  ].join('\n');
+
+  for (const e of entries) {
+    const attText = e.attachments.length
+      ? '\n' + e.attachments.map((a) => `   📎 [${a.name}](${a.url})`).join('\n')
+      : '';
+    const editText = e.editHistory.length
+      ? `\n   ✏️ _تم التعديل (${e.editHistory.length}x) — آخر نص سابق:_ ${e.editHistory[e.editHistory.length - 1].oldContent || '_بدون نص_'}`
+      : '';
+    const embText = e.embedsSummary.length
+      ? '\n' + e.embedsSummary.map((em) => `   📦 Embed: ${em.title || em.description || 'محتوى'}`).join('\n')
+      : '';
+
+    const line = `**[${e.time}] ${e.author}:** ${e.content || '_بدون نص_'}${attText}${editText}${embText}`;
+    if ((current + '\n\n' + line).length > 1800) {
+      pages.push(current);
       current = line;
     } else {
-      current = current ? `${current}\n${line}` : line;
+      current = current ? `${current}\n\n${line}` : line;
     }
   }
-  if (current) chunks.push(current);
 
-  return chunks.map((text, index) =>
-    new EmbedBuilder()
+  if (deletions.length) {
+    const delSection =
+      '**🗑 رسائل تم حذفها داخل التذكرة:**\n' +
+      deletions
+        .map((d) => `• [${d.time}] **${d.author}:** ${d.content || '_بدون نص_'}`)
+        .join('\n');
+    if ((current + '\n\n' + delSection).length > 1800) {
+      if (current) pages.push(current);
+      current = delSection;
+    } else {
+      current = current ? `${current}\n\n${delSection}` : delSection;
+    }
+  }
+
+  if (events.length) {
+    const evSection =
+      '**⚡ سجل الأحداث داخل التذكرة:**\n' +
+      events.map((ev) => `• [${ev.time}] ${ev.text}`).join('\n');
+    if ((current + '\n\n' + evSection).length > 1800) {
+      if (current) pages.push(current);
+      current = evSection;
+    } else {
+      current = current ? `${current}\n\n${evSection}` : evSection;
+    }
+  }
+
+  if (!pages.length) {
+    pages.push(current || 'لا توجد رسائل مسجلة في هذه التذكرة.');
+  } else if (current) {
+    pages.push(current);
+  }
+
+  const pageEmbeds = pages.map((text, index) => {
+    const emb = new EmbedBuilder()
       .setColor(0x1D6FE5)
-      .setTitle(`سجل التذكرة • ${meta.sectionLabel}`)
-      .setDescription(`\`\`\`text\n${text}\n\`\`\``)
-      .addFields(
-        { name: 'صاحب التذكرة', value: `<@${meta.ownerId}>`, inline: true },
-        { name: 'أغلقها', value: `<@${meta.closedById}>`, inline: true },
-        { name: 'السبب', value: meta.reason || 'بدون سبب', inline: false }
-      )
-      .setFooter({ text: `صفحة ${index + 1} من ${chunks.length} • TM MARKET` })
-      .setTimestamp()
-  );
+      .setTitle(`سجل التذكرة • ${meta.channelName}`)
+      .setDescription(`${index === 0 ? `${headerBlock}\n\n---\n\n` : ''}${text}`.slice(0, 4000))
+      .setFooter({ text: `صفحة ${index + 1} من ${pages.length} • TM MARKET` })
+      .setTimestamp();
+
+    if (index === 0 && imageUrls[0]) {
+      emb.setImage(imageUrls[0]);
+    }
+    return emb;
+  });
+
+  // ملف HTML لعرض كل الرسائل والصور والتعديلات والمحذوفات والأحداث
+  const htmlMessages = entries
+    .map((e) => {
+      const imgs = e.attachments
+        .filter((a) => a.isImage)
+        .map(
+          (a) =>
+            `<div class="att"><a href="${escapeHtml(a.url)}" target="_blank"><img src="${escapeHtml(a.url)}" alt="${escapeHtml(a.name)}" /></a></div>`
+        )
+        .join('');
+      const files = e.attachments
+        .filter((a) => !a.isImage)
+        .map((a) => `<div class="file"><a href="${escapeHtml(a.url)}" target="_blank">${escapeHtml(a.name)}</a></div>`)
+        .join('');
+      const editsHtml = e.editHistory.length
+        ? `<div class="edits"><strong>تعديلات سابقة:</strong><ul>${e.editHistory
+            .map((ed) => `<li>[${escapeHtml(ed.time)}] ${escapeHtml(ed.oldContent || 'بدون نص')}</li>`)
+            .join('')}</ul></div>`
+        : '';
+
+      return `
+        <div class="msg">
+          <div class="meta"><span class="author">${escapeHtml(e.author)}</span> <span class="time">${escapeHtml(e.time)}</span></div>
+          <div class="body">${escapeHtml(e.content) || '<em>بدون نص</em>'}</div>
+          ${imgs}${files}${editsHtml}
+        </div>`;
+    })
+    .join('\n');
+
+  const htmlDeletions = deletions.length
+    ? `<h2>الرسائل المحذوفة</h2>` +
+      deletions
+        .map(
+          (d) =>
+            `<div class="msg del"><div class="meta"><span class="author">${escapeHtml(d.author)}</span> <span class="time">${escapeHtml(d.time)}</span></div><div class="body">${escapeHtml(d.content) || '<em>بدون نص</em>'}</div></div>`
+        )
+        .join('\n')
+    : '';
+
+  const htmlEvents = events.length
+    ? `<h2>سجل الأحداث</h2><ul>` +
+      events.map((ev) => `<li>[${escapeHtml(ev.time)}] ${escapeHtml(ev.text)}</li>`).join('\n') +
+      `</ul>`
+    : '';
+
+  const html = `<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<title>سجل التذكرة - ${escapeHtml(meta.channelName)}</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+  .card { max-width: 920px; margin: auto; background: #1e293b; border-radius: 12px; padding: 20px; }
+  h1 { margin: 0 0 12px; font-size: 20px; color: #60a5fa; }
+  h2 { margin: 24px 0 10px; font-size: 16px; color: #93c5fd; }
+  .info { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; color: #cbd5e1; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
+  .msg { background: #0f172a; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+  .msg.del { border-right: 4px solid #ef4444; }
+  .meta { font-size: 12px; color: #94a3b8; margin-bottom: 6px; }
+  .author { font-weight: 700; color: #93c5fd; }
+  .body { white-space: pre-wrap; line-height: 1.6; }
+  .edits { margin-top: 8px; font-size: 12px; color: #fbbf24; }
+  .att img { max-width: 420px; max-height: 320px; border-radius: 8px; margin-top: 8px; display: block; }
+  .file a { color: #38bdf8; display: inline-block; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>سجل التذكرة: ${escapeHtml(meta.channelName)} (${escapeHtml(meta.sectionLabel)})</h1>
+    <div class="info">
+      <div>صاحب التذكرة: <strong>${escapeHtml(meta.ownerId)}</strong></div>
+      <div>أغلقها: <strong>${escapeHtml(meta.closedById)}</strong></div>
+      <div>السبب: <strong>${escapeHtml(meta.reason || 'بدون سبب')}</strong></div>
+      <div>الرسائل: <strong>${entries.length}</strong></div>
+      <div>الصور: <strong>${imageUrls.length}</strong></div>
+      <div>المحذوفة: <strong>${deletions.length}</strong></div>
+    </div>
+    ${htmlMessages || '<p>لا توجد رسائل.</p>'}
+    ${htmlDeletions}
+    ${htmlEvents}
+  </div>
+</body>
+</html>`;
+
+  return {
+    meta,
+    entries,
+    events,
+    deletions,
+    pageEmbeds,
+    imageUrls,
+    messageCount: entries.length,
+    htmlContent: html
+  };
+}
+
+async function saveTranscriptToDisk(transcriptId, payload) {
+  await fsp.mkdir(LOGS_DIR, { recursive: true });
+  const filePath = path.join(LOGS_DIR, `${transcriptId}.json`);
+  const serializable = {
+    meta: payload.meta,
+    entries: payload.entries,
+    events: payload.events,
+    deletions: payload.deletions,
+    imageUrls: payload.imageUrls,
+    htmlContent: payload.htmlContent
+  };
+  await fsp.writeFile(filePath, JSON.stringify(serializable, null, 2), 'utf8');
+}
+
+async function loadTranscriptEntry(transcriptId) {
+  const cached = transcripts.get(transcriptId);
+  if (cached) return cached;
+
+  const filePath = path.join(LOGS_DIR, `${transcriptId}.json`);
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const data = JSON.parse(raw);
+
+    // إعادة بناء الصفحات من البيانات المحفوظة
+    const syntheticMessages = (data.entries || []).map((e) => ({
+      id: e.id,
+      createdTimestamp: Date.parse(e.time.replace(' ', 'T') + ':00Z') || Date.now(),
+      author: { tag: e.author, id: e.authorId },
+      content: e.content,
+      attachments: new Map((e.attachments || []).map((a, idx) => [String(idx), a])),
+      embeds: e.embedsSummary || []
+    }));
+
+    const editsMap = new Map();
+    for (const e of data.entries || []) {
+      if (e.editHistory?.length) editsMap.set(e.id, e.editHistory);
+    }
+
+    const rebuilt = buildTranscriptData(syntheticMessages, data.meta, {
+      events: data.events || [],
+      edits: editsMap,
+      deletions: data.deletions || []
+    });
+
+    const entry = {
+      meta: data.meta,
+      pageEmbeds: rebuilt.pageEmbeds,
+      imageUrls: data.imageUrls || [],
+      htmlContent: data.htmlContent || rebuilt.htmlContent,
+      page: 0
+    };
+    transcripts.set(transcriptId, entry);
+    return entry;
+  } catch {
+    return null;
+  }
 }
 
 async function updateTicketStatusEmbed(message, channelId) {
@@ -274,6 +534,100 @@ async function updateTicketStatusEmbed(message, channelId) {
     .catch(() => {});
 }
 
+async function createTicketChannel(guild, user, choice, parentId = null, referenceNote = '') {
+  const section = SECTIONS[choice] || SECTIONS.support;
+  const userKey = `${guild.id}:${user.id}:${choice}`;
+  const userPart = sanitizeChannelName(user.username, 'عضو');
+  const channelName = sanitizeChannelName(`${section.prefix}-${userPart}`, section.prefix);
+  const topic = `owner:${user.id}|section:${choice}|key:${userKey}`;
+  const staffRoleIds = getStaffRoleIds();
+
+  const overwrites = [
+    { id: guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
+    {
+      id: user.id,
+      allow: [
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.SendMessages,
+        PermissionsBitField.Flags.ReadMessageHistory,
+        PermissionsBitField.Flags.AttachFiles
+      ]
+    },
+    {
+      id: client.user.id,
+      allow: [
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.SendMessages,
+        PermissionsBitField.Flags.ManageChannels
+      ]
+    }
+  ];
+
+  for (const roleId of staffRoleIds) {
+    overwrites.push({
+      id: roleId,
+      allow: [
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.SendMessages,
+        PermissionsBitField.Flags.ReadMessageHistory
+      ]
+    });
+  }
+
+  const ticketChannel = await guild.channels.create({
+    name: channelName,
+    type: ChannelType.GuildText,
+    parent: parentId,
+    topic,
+    permissionOverwrites: overwrites
+  });
+
+  ensureTicketState(ticketChannel.id);
+  recordTicketEvent(ticketChannel.id, `تم فتح التذكرة بواسطة <@${user.id}> في قسم ${section.label}.`);
+
+  if (section.isOrder) {
+    openTickets.set(userKey, ticketChannel.id);
+  }
+
+  const staffMentions = staffRoleIds.length
+    ? staffRoleIds.map((id) => `<@&${id}>`).join(' ')
+    : '';
+
+  const description = [
+    `مرحباً <@${user.id}> في قسم **${section.label}**.`,
+    section.intro,
+    referenceNote ? `\n${referenceNote}` : '',
+    '',
+    '**لإتمام طلبك بدقة، يُرجى تزويدنا بالبيانات التالية:**',
+    ...section.fields,
+    '',
+    'تنويه تنظيمي: يُرجى عدم منشن الإدارة أو البائعين داخل التذكرة؛ تم إشعار الفريق المختص وسيتم خدمتك فوراً.'
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const ticketEmbed = new EmbedBuilder()
+    .setColor(0x1D6FE5)
+    .setTitle(`مرحباً بك في ${channelName}`)
+    .setDescription(description)
+    .addFields(
+      { name: 'صاحب التذكرة', value: `<@${user.id}>`, inline: true },
+      { name: 'القسم', value: section.label, inline: true },
+      { name: 'الحالة', value: 'مفتوحة 🟢', inline: true },
+      { name: 'المستلم', value: 'لم يتم الاستلام', inline: true }
+    )
+    .setFooter({ text: 'نظام التذاكر • TM MARKET' })
+    .setTimestamp();
+
+  await ticketChannel.send({
+    content: `<@${user.id}> ${staffMentions}`.trim(),
+    embeds: [ticketEmbed],
+    components: [buildTicketActionRow(ticketChannel.id)]
+  });
+
+  return ticketChannel;
+}
+
 async function closeAndLogTicket(interaction, reason) {
   const channel = interaction.channel;
   if (!channel || !channel.isTextBased()) {
@@ -283,7 +637,7 @@ async function closeAndLogTicket(interaction, reason) {
 
   const topic = channel.topic || '';
   const ownerMatch = topic.match(/owner:(\d+)/);
-  const sectionMatch = topic.match(/section:([a-z_]+)/);
+  const sectionMatch = topic.match(/section:([^|]+)/);
   const keyMatch = topic.match(/key:([^|]+)/);
 
   if (keyMatch) {
@@ -292,47 +646,110 @@ async function closeAndLogTicket(interaction, reason) {
   claimedTickets.delete(channel.id);
   lockedTickets.delete(channel.id);
 
+  recordTicketEvent(channel.id, `تم إغلاق التذكرة بواسطة <@${interaction.user.id}> — السبب: ${reason || 'بدون سبب'}.`);
+
   const fetched = await channel.messages.fetch({ limit: 100 }).catch(() => new Map());
   const sectionKey = sectionMatch?.[1] || 'support';
+  const ownerId = ownerMatch?.[1] || interaction.user.id;
   const meta = {
-    ownerId: ownerMatch?.[1] || interaction.user.id,
+    ownerId,
     closedById: interaction.user.id,
+    sectionKey,
     sectionLabel: SECTIONS[sectionKey]?.label || sectionKey,
+    channelName: channel.name,
     reason
   };
 
-  const pages = buildTranscriptPages([...fetched.values()], meta);
-  const transcriptId = `${Date.now()}`;
-  transcripts.set(transcriptId, { pages, page: 0 });
+  const liveState = ensureTicketState(channel.id);
+  const transcript = buildTranscriptData([...fetched.values()], meta, liveState);
+  const transcriptId = `${Date.now()}-${channel.id}`;
+
+  transcripts.set(transcriptId, {
+    meta,
+    pageEmbeds: transcript.pageEmbeds,
+    imageUrls: transcript.imageUrls,
+    htmlContent: transcript.htmlContent,
+    page: 0
+  });
+  await saveTranscriptToDisk(transcriptId, transcript).catch((err) =>
+    console.error('Failed to save transcript to disk:', err)
+  );
+  liveTickets.delete(channel.id);
 
   const logChannel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
   if (logChannel?.isTextBased()) {
-    const navRow = new ActionRowBuilder().addComponents(
+    const summaryEmbed = new EmbedBuilder()
+      .setColor(0x1D6FE5)
+      .setTitle(`إغلاق تذكرة • ${channel.name}`)
+      .addFields(
+        { name: 'القسم', value: meta.sectionLabel, inline: true },
+        { name: 'صاحب التذكرة', value: `<@${ownerId}>`, inline: true },
+        { name: 'أغلقها', value: `<@${interaction.user.id}>`, inline: true },
+        { name: 'الرسائل', value: `${transcript.messageCount}`, inline: true },
+        { name: 'الصور', value: `${transcript.imageUrls.length}`, inline: true },
+        { name: 'السبب', value: reason || 'بدون سبب', inline: false }
+      )
+      .setFooter({ text: 'نظام التذاكر • TM MARKET' })
+      .setTimestamp();
+
+    const logRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
-        .setCustomId(`tm_log_page:${transcriptId}:prev`)
-        .setLabel('السابق')
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(true),
+        .setCustomId(`tm_view_log:${transcriptId}`)
+        .setLabel('View Log')
+        .setEmoji('📄')
+        .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
-        .setCustomId(`tm_log_page:${transcriptId}:next`)
-        .setLabel('التالي')
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(pages.length <= 1)
+        .setCustomId(`tm_reopen_ticket:${transcriptId}`)
+        .setLabel('فتح تذكرة')
+        .setEmoji('🔓')
+        .setStyle(ButtonStyle.Success)
     );
 
     await logChannel.send({
-      embeds: [pages[0]],
-      components: pages.length > 1 ? [navRow] : []
+      embeds: [summaryEmbed],
+      components: [logRow]
     });
   }
 
-  await interaction.reply({ content: 'سيتم إغلاق التذكرة وإرسال السجل...' });
+  await interaction.reply({ content: 'سيتم إغلاق التذكرة وإرسال اللوق...' });
   setTimeout(() => channel.delete().catch(() => {}), 2000);
 }
+
+client.on('messageUpdate', (oldMessage, newMessage) => {
+  if (!newMessage?.guildId || !liveTickets.has(newMessage.channelId)) return;
+  if (oldMessage?.content === newMessage?.content) return;
+
+  const state = ensureTicketState(newMessage.channelId);
+  const list = state.edits.get(newMessage.id) || [];
+  list.push({
+    time: new Date().toISOString().replace('T', ' ').slice(0, 16),
+    oldContent: oldMessage?.content || ''
+  });
+  state.edits.set(newMessage.id, list);
+  recordTicketEvent(
+    newMessage.channelId,
+    `تم تعديل رسالة بواسطة ${newMessage.author?.tag || 'مستخدم'}.`
+  );
+});
+
+client.on('messageDelete', (message) => {
+  if (!message?.guildId || !liveTickets.has(message.channelId)) return;
+  const state = ensureTicketState(message.channelId);
+  state.deletions.push({
+    time: new Date().toISOString().replace('T', ' ').slice(0, 16),
+    author: message.author?.tag || 'Unknown',
+    content: message.content || ''
+  });
+  recordTicketEvent(
+    message.channelId,
+    `تم حذف رسالة لـ ${message.author?.tag || 'مستخدم'}.`
+  );
+});
 
 client.on('channelDelete', (channel) => {
   claimedTickets.delete(channel.id);
   lockedTickets.delete(channel.id);
+  liveTickets.delete(channel.id);
   const topic = channel.topic || '';
   const keyMatch = topic.match(/key:([^|]+)/);
   if (keyMatch) {
@@ -385,87 +802,12 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const parentId = process.env.TICKET_CATEGORY_ID || interaction.channel.parentId || null;
-      const userPart = sanitizeChannelName(interaction.user.username, 'عضو');
-      const channelName = sanitizeChannelName(`${section.prefix}-${userPart}`, section.prefix);
-      const topic = `owner:${interaction.user.id}|section:${choice}|key:${userKey}`;
-      const staffRoleIds = getStaffRoleIds();
-
-      const overwrites = [
-        { id: interaction.guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
-        {
-          id: interaction.user.id,
-          allow: [
-            PermissionsBitField.Flags.ViewChannel,
-            PermissionsBitField.Flags.SendMessages,
-            PermissionsBitField.Flags.ReadMessageHistory,
-            PermissionsBitField.Flags.AttachFiles
-          ]
-        },
-        {
-          id: client.user.id,
-          allow: [
-            PermissionsBitField.Flags.ViewChannel,
-            PermissionsBitField.Flags.SendMessages,
-            PermissionsBitField.Flags.ManageChannels
-          ]
-        }
-      ];
-
-      for (const roleId of staffRoleIds) {
-        overwrites.push({
-          id: roleId,
-          allow: [
-            PermissionsBitField.Flags.ViewChannel,
-            PermissionsBitField.Flags.SendMessages,
-            PermissionsBitField.Flags.ReadMessageHistory
-          ]
-        });
-      }
-
-      const ticketChannel = await interaction.guild.channels.create({
-        name: channelName,
-        type: ChannelType.GuildText,
-        parent: parentId,
-        topic,
-        permissionOverwrites: overwrites
-      });
-
-      if (section.isOrder) {
-        openTickets.set(userKey, ticketChannel.id);
-      }
-
-      const staffMentions = staffRoleIds.length
-        ? staffRoleIds.map((id) => `<@&${id}>`).join(' ')
-        : '';
-
-      const description = [
-        `مرحباً <@${interaction.user.id}> في قسم **${section.label}**.`,
-        section.intro,
-        '',
-        '**لإتمام طلبك بدقة، يُرجى تزويدنا بالبيانات التالية:**',
-        ...section.fields,
-        '',
-        'تنويه تنظيمي: يُرجى عدم منشن الإدارة أو البائعين داخل التذكرة؛ تم إشعار الفريق المختص وسيتم خدمتك فوراً.'
-      ].join('\n');
-
-      const ticketEmbed = new EmbedBuilder()
-        .setColor(0x1D6FE5)
-        .setTitle(`مرحباً بك في ${channelName}`)
-        .setDescription(description)
-        .addFields(
-          { name: 'صاحب التذكرة', value: `<@${interaction.user.id}>`, inline: true },
-          { name: 'القسم', value: section.label, inline: true },
-          { name: 'الحالة', value: 'مفتوحة 🟢', inline: true },
-          { name: 'المستلم', value: 'لم يتم الاستلام', inline: true }
-        )
-        .setFooter({ text: 'نظام التذاكر • TM MARKET' })
-        .setTimestamp();
-
-      await ticketChannel.send({
-        content: `<@${interaction.user.id}> ${staffMentions}`.trim(),
-        embeds: [ticketEmbed],
-        components: [buildTicketActionRow(ticketChannel.id)]
-      });
+      const ticketChannel = await createTicketChannel(
+        interaction.guild,
+        interaction.user,
+        choice,
+        parentId
+      );
 
       await interaction.reply({
         content: `تم فتح التذكرة: <#${ticketChannel.id}>`,
@@ -475,6 +817,143 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (interaction.isButton()) {
+      if (interaction.customId.startsWith('tm_view_log:')) {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({
+            content: 'عرض السجل مخصص للرتبة المحددة أو أصحاب الصلاحيات فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const transcriptId = interaction.customId.slice('tm_view_log:'.length);
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry) {
+          await interaction.reply({ content: 'انتهت صلاحية هذا السجل.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const navRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:prev`)
+            .setLabel('السابق')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page === 0),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:next`)
+            .setLabel('التالي')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page >= entry.pageEmbeds.length - 1),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_html:${transcriptId}`)
+            .setLabel('تحميل HTML')
+            .setEmoji('🌐')
+            .setStyle(ButtonStyle.Secondary)
+        );
+
+        await interaction.reply({
+          embeds: [entry.pageEmbeds[entry.page]],
+          components: [navRow],
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (interaction.customId.startsWith('tm_log_html:')) {
+        const transcriptId = interaction.customId.slice('tm_log_html:'.length);
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry?.htmlContent) {
+          await interaction.reply({ content: 'ملف السجل غير متوفر.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const file = new AttachmentBuilder(Buffer.from(entry.htmlContent, 'utf8'), {
+          name: `transcript-${sanitizeChannelName(entry.meta?.channelName, 'ticket')}.html`
+        });
+
+        await interaction.reply({
+          content: 'نسخة HTML الكاملة للتذكرة:',
+          files: [file],
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (interaction.customId.startsWith('tm_reopen_ticket:')) {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({
+            content: 'إعادة فتح التذكرة مخصصة للرتبة المحددة أو أصحاب الصلاحيات فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const transcriptId = interaction.customId.slice('tm_reopen_ticket:'.length);
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry) {
+          await interaction.reply({ content: 'انتهت صلاحية هذا السجل.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const ownerUser = await client.users.fetch(entry.meta.ownerId).catch(() => interaction.user);
+        const parentId = process.env.TICKET_CATEGORY_ID || null;
+        const reopened = await createTicketChannel(
+          interaction.guild,
+          ownerUser,
+          entry.meta.sectionKey,
+          parentId,
+          `📌 تمت إعادة فتح التذكرة مرجعياً للسجل السابق: **${entry.meta.channelName}**`
+        );
+
+        await interaction.reply({
+          content: `تم فتح تذكرة جديدة: <#${reopened.id}>`,
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (interaction.customId.startsWith('tm_log_page:')) {
+        const restPart = interaction.customId.slice('tm_log_page:'.length);
+        const lastColon = restPart.lastIndexOf(':');
+        const transcriptId = restPart.slice(0, lastColon);
+        const dir = restPart.slice(lastColon + 1);
+
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry) {
+          await interaction.reply({ content: 'انتهت صلاحية هذا السجل.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        entry.page =
+          dir === 'prev'
+            ? Math.max(0, entry.page - 1)
+            : Math.min(entry.pageEmbeds.length - 1, entry.page + 1);
+
+        const navRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:prev`)
+            .setLabel('السابق')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page === 0),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:next`)
+            .setLabel('التالي')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page >= entry.pageEmbeds.length - 1),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_html:${transcriptId}`)
+            .setLabel('تحميل HTML')
+            .setEmoji('🌐')
+            .setStyle(ButtonStyle.Secondary)
+        );
+
+        await interaction.update({
+          embeds: [entry.pageEmbeds[entry.page]],
+          components: [navRow]
+        });
+        return;
+      }
+
       const staffAllowed = await isStaff(interaction);
 
       if (interaction.customId === 'tm_claim_ticket') {
@@ -496,6 +975,7 @@ client.on('interactionCreate', async (interaction) => {
         }
 
         claimedTickets.set(interaction.channel.id, interaction.user.id);
+        recordTicketEvent(interaction.channel.id, `تم استلام التذكرة بواسطة <@${interaction.user.id}>.`);
         await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
         await interaction.reply({ content: `تم استلام التذكرة بواسطة <@${interaction.user.id}>.` });
         return;
@@ -522,6 +1002,7 @@ client.on('interactionCreate', async (interaction) => {
         }
 
         claimedTickets.delete(interaction.channel.id);
+        recordTicketEvent(interaction.channel.id, `تم إلغاء استلام التذكرة بواسطة <@${interaction.user.id}>.`);
         await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
         await interaction.reply({ content: `تم إلغاء استلام التذكرة بواسطة <@${interaction.user.id}>.` });
         return;
@@ -574,10 +1055,12 @@ client.on('interactionCreate', async (interaction) => {
 
         if (isLocked) {
           lockedTickets.delete(interaction.channel.id);
+          recordTicketEvent(interaction.channel.id, `تم فتح التذكرة بواسطة <@${interaction.user.id}>.`);
           await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
           await interaction.reply({ content: `تم فتح التذكرة بواسطة <@${interaction.user.id}>.` });
         } else {
           lockedTickets.add(interaction.channel.id);
+          recordTicketEvent(interaction.channel.id, `تم قفل التذكرة بواسطة <@${interaction.user.id}>.`);
           await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
           await interaction.reply({ content: `تم قفل التذكرة بواسطة <@${interaction.user.id}>.` });
         }
@@ -606,36 +1089,6 @@ client.on('interactionCreate', async (interaction) => {
 
         modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
         await interaction.showModal(modal);
-        return;
-      }
-
-      if (interaction.customId.startsWith('tm_log_page:')) {
-        const [, transcriptId, dir] = interaction.customId.split(':');
-        const entry = transcripts.get(transcriptId);
-        if (!entry) {
-          await interaction.reply({ content: 'انتهت صلاحية هذا السجل.', flags: MessageFlags.Ephemeral });
-          return;
-        }
-
-        entry.page =
-          dir === 'prev'
-            ? Math.max(0, entry.page - 1)
-            : Math.min(entry.pages.length - 1, entry.page + 1);
-
-        const navRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`tm_log_page:${transcriptId}:prev`)
-            .setLabel('السابق')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(entry.page === 0),
-          new ButtonBuilder()
-            .setCustomId(`tm_log_page:${transcriptId}:next`)
-            .setLabel('التالي')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(entry.page >= entry.pages.length - 1)
-        );
-
-        await interaction.update({ embeds: [entry.pages[entry.page]], components: [navRow] });
       }
       return;
     }
@@ -652,6 +1105,10 @@ client.on('interactionCreate', async (interaction) => {
       const rawName = interaction.fields.getTextInputValue('new_ticket_name');
       const finalName = sanitizeChannelName(rawName, 'تذكرة');
       await interaction.channel.setName(finalName);
+      recordTicketEvent(
+        interaction.channel.id,
+        `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.`
+      );
       await interaction.reply({
         content: `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.`
       });
