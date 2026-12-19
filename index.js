@@ -21,10 +21,10 @@ const {
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583899305641508945';
 
 const SECTIONS = {
-  discord_products: { label: 'منتجات الدسكورد', prefix: 'discord', isOrder: true },
-  subscriptions: { label: 'الاشتراكات', prefix: 'subs', isOrder: true },
-  exchange: { label: 'للصرف', prefix: 'exchange', isOrder: true },
-  support: { label: 'الدعم الفني و الاستفسار', prefix: 'support', isOrder: false }
+  discord_products: { label: 'منتجات الدسكورد', prefix: 'منتجات-دسكورد', isOrder: true },
+  subscriptions: { label: 'الاشتراكات', prefix: 'اشتراك', isOrder: true },
+  exchange: { label: 'للصرف', prefix: 'صرف', isOrder: true },
+  support: { label: 'الدعم الفني و الاستفسار', prefix: 'دعم', isOrder: false }
 };
 
 const client = new Client({
@@ -77,12 +77,16 @@ async function syncCommands(slashData) {
   }
 }
 
-function sanitizeChannelPart(input) {
-  return String(input || 'user')
+function sanitizeChannelName(input, fallback = 'تذكرة') {
+  const cleaned = String(input || '')
+    .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9\u0600-\u06ff_-]+/gi, '-')
+    .replace(/\s+/g, '-')
+    .replace(/[^\u0600-\u06ffa-z0-9_-]+/gi, '-')
+    .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 20) || 'user';
+    .slice(0, 90);
+  return cleaned || fallback;
 }
 
 function isStaff(member) {
@@ -110,12 +114,17 @@ function buildTicketActionRow(channelId) {
         .setLabel('استلام التذكرة')
         .setStyle(ButtonStyle.Secondary);
 
+  const renameButton = new ButtonBuilder()
+    .setCustomId('tm_rename_ticket_modal')
+    .setLabel('تغيير اسم التذكرة')
+    .setStyle(ButtonStyle.Secondary);
+
   const closeButton = new ButtonBuilder()
     .setCustomId('tm_close_ticket_modal')
     .setLabel('إغلاق التذكرة')
     .setStyle(ButtonStyle.Danger);
 
-  return new ActionRowBuilder().addComponents(claimButton, closeButton);
+  return new ActionRowBuilder().addComponents(claimButton, renameButton, closeButton);
 }
 
 function buildTranscriptPages(channel, messages, meta) {
@@ -195,7 +204,8 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const parentId = process.env.TICKET_CATEGORY_ID || interaction.channel.parentId || null;
-      const channelName = `${section.prefix}-${sanitizeChannelPart(interaction.user.username)}`;
+      const userPart = sanitizeChannelName(interaction.user.username, 'عضو');
+      const channelName = sanitizeChannelName(`${section.prefix}-${userPart}`, section.prefix);
 
       const overwrites = [
         { id: interaction.guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
@@ -314,6 +324,32 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
+      if (interaction.customId === 'tm_rename_ticket_modal') {
+        if (!isStaff(interaction.member)) {
+          await interaction.reply({
+            content: 'تغيير اسم التذكرة مخصص للإدارة والبائعين فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId('tm_rename_ticket_submit')
+          .setTitle('تغيير اسم التذكرة');
+
+        const nameInput = new TextInputBuilder()
+          .setCustomId('new_ticket_name')
+          .setLabel('الاسم الجديد للتذكرة (مثال: اشتراك-نتفلكس)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+          .setMaxLength(90)
+          .setPlaceholder('اكتب اسم الطلب مثل: اشتراك-نتفلكس');
+
+        modal.addComponents(new ActionRowBuilder().addComponents(nameInput));
+        await interaction.showModal(modal);
+        return;
+      }
+
       if (interaction.customId === 'tm_close_ticket_modal') {
         if (!isStaff(interaction.member)) {
           await interaction.reply({
@@ -364,6 +400,22 @@ client.on('interactionCreate', async (interaction) => {
 
         await interaction.update({ embeds: [entry.pages[entry.page]], components: [navRow] });
       }
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId === 'tm_rename_ticket_submit') {
+      if (!isStaff(interaction.member)) {
+        await interaction.reply({
+          content: 'تغيير اسم التذكرة مخصص للإدارة والبائعين فقط.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      const rawName = interaction.fields.getTextInputValue('new_ticket_name');
+      const finalName = sanitizeChannelName(rawName, 'تذكرة');
+      await interaction.channel.setName(finalName);
+      await interaction.reply({ content: `تم تغيير اسم التذكرة إلى **${finalName}** بواسطة <@${interaction.user.id}>.` });
       return;
     }
 
