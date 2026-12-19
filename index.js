@@ -75,12 +75,11 @@ client.on('messageCreate', async message => {
   const amount = parseAmountInput(message.content);
   if (!amount) return;
 
-  const totalWithTax = Math.floor((amount * 20) / 19) + 1;
+  const totalWithTax = Math.ceil((amount * 20) / 19);
 
   const embed = new EmbedBuilder()
     .setColor(0x5865F2)
-    .setDescription(`💰 Your Tax: \`${totalWithTax}\``)
-    .setFooter({ text: 'TM MARKET • Tax' });
+    .setDescription(`💰 Your Tax: \`${totalWithTax}\``);
 
   await message.reply({ embeds: [embed] });
 });
