@@ -11,7 +11,8 @@ const {
   PermissionFlagsBits,
   ActionRowBuilder,
   ButtonBuilder,
-  ButtonStyle
+  ButtonStyle,
+  MessageFlags
 } = require('discord.js');
 
 const client = new Client({
@@ -37,7 +38,7 @@ for (const file of commandFiles) {
   }
 }
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log(`TM MARKET Bot online as ${client.user.tag}`);
 
   const token = process.env.DISCORD_TOKEN;
@@ -54,16 +55,31 @@ client.once('ready', async () => {
 });
 
 function parseAmountInput(raw) {
+  if (typeof raw !== 'string') return null;
   const cleaned = raw.trim().toLowerCase().replace(/,/g, '');
+  if (cleaned.length > 32) return null;
+
   const match = cleaned.match(/^(\d+(?:\.\d+)?)([kmb])?$/);
   if (!match) return null;
 
-  const num = parseFloat(match[1]);
+  const num = Number(match[1]);
   if (!Number.isFinite(num) || num <= 0) return null;
 
-  const multipliers = { k: 1e3, m: 1e6, b: 1e9 };
+  const multipliers = { k: 1_000, m: 1_000_000, b: 1_000_000_000 };
   const factor = match[2] ? multipliers[match[2]] : 1;
-  return Math.round(num * factor);
+  const total = num * factor;
+
+  if (!Number.isSafeInteger(Math.round(total)) && total > Number.MAX_SAFE_INTEGER) {
+    return null;
+  }
+  return Math.round(total);
+}
+
+// حساب ضريبة ProBot الحقيقية (المبلغ مع الرسوم بحيث يغطي ضريبة 5% عند التحويل)
+function calculateProBotTax(amount) {
+  const amt = BigInt(amount);
+  const total = (amt * 20n + 18n) / 19n; // يعادل Math.ceil((amount * 20) / 19) بدقة كاملة
+  return total.toString();
 }
 
 client.on('messageCreate', async message => {
@@ -75,9 +91,12 @@ client.on('messageCreate', async message => {
   const amount = parseAmountInput(message.content);
   if (!amount) return;
 
-  const totalWithTax = Math.ceil((amount * 20) / 19);
+  const totalWithTax = calculateProBotTax(amount);
 
-  await message.reply(`your tax ${totalWithTax}`);
+  await message.reply({
+    content: `💰 Your Tax: ${totalWithTax}`,
+    allowedMentions: { repliedUser: false }
+  }).catch(err => console.error('Tax reply error:', err));
 });
 
 client.on('interactionCreate', async interaction => {
@@ -89,10 +108,11 @@ client.on('interactionCreate', async interaction => {
       await command.execute(interaction);
     } catch (err) {
       console.error(err);
+      const payload = { content: 'صار خطأ أثناء تنفيذ الأمر.', flags: MessageFlags.Ephemeral };
       if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({ content: 'صار خطأ أثناء تنفيذ الأمر.', ephemeral: true });
+        await interaction.followUp(payload).catch(() => {});
       } else {
-        await interaction.reply({ content: 'صار خطأ أثناء تنفيذ الأمر.', ephemeral: true });
+        await interaction.reply(payload).catch(() => {});
       }
     }
     return;
@@ -101,7 +121,10 @@ client.on('interactionCreate', async interaction => {
   if (interaction.isStringSelectMenu() && interaction.customId === 'tm_ticket_select') {
     const choice = interaction.values[0];
     if (choice === 'reset_menu') {
-      return interaction.reply({ content: 'تم تحديث القائمة، تقدر تختار قسم آخر الآن.', ephemeral: true });
+      return interaction.reply({
+        content: 'تم تحديث القائمة، تقدر تختار قسم آخر الآن.',
+        flags: MessageFlags.Ephemeral
+      });
     }
 
     const categoryNames = {
@@ -112,28 +135,44 @@ client.on('interactionCreate', async interaction => {
     };
 
     const ticketLabel = categoryNames[choice] || 'طلب';
-    const channelName = `ticket-${ticketLabel}-${interaction.user.username}`.toLowerCase().slice(0, 90);
+    const safeUser = interaction.user.username.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || 'user';
+    const channelName = `ticket-${ticketLabel}-${safeUser}`.toLowerCase().slice(0, 95);
+
+    const permissionOverwrites = [
+      { id: interaction.guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+      {
+        id: interaction.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles
+        ]
+      }
+    ];
+
+    if (process.env.STAFF_ROLE_ID) {
+      permissionOverwrites.push({
+        id: process.env.STAFF_ROLE_ID,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageChannels
+        ]
+      });
+    }
 
     try {
       const ticketChannel = await interaction.guild.channels.create({
         name: channelName,
         type: ChannelType.GuildText,
-        permissionOverwrites: [
-          { id: interaction.guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-          {
-            id: interaction.user.id,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ReadMessageHistory,
-              PermissionFlagsBits.AttachFiles
-            ]
-          }
-        ]
+        parent: process.env.TICKET_CATEGORY_ID || undefined,
+        permissionOverwrites
       });
 
       const welcomeEmbed = new EmbedBuilder()
-        .setColor(0x5865F2)
+        .setColor(0x2563EB)
         .setTitle(`🎫 تذكرة جديدة — ${ticketLabel.replace(/-/g, ' ')}`)
         .setDescription(
           `أهلاً بك ${interaction.user} في **TM MARKET**!\n\n` +
@@ -158,21 +197,32 @@ client.on('interactionCreate', async interaction => {
         components: [closeRow]
       });
 
-      await interaction.reply({ content: `تم فتح تذكرتك بنجاح: ${ticketChannel}`, ephemeral: true });
+      await interaction.reply({
+        content: `تم فتح تذكرتك بنجاح: ${ticketChannel}`,
+        flags: MessageFlags.Ephemeral
+      });
     } catch (err) {
       console.error(err);
       await interaction.reply({
         content: 'تعذر فتح التذكرة، تأكد أن البوت عنده صلاحية Manage Channels.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
     return;
   }
 
   if (interaction.isButton() && interaction.customId === 'close_ticket') {
+    const channel = interaction.channel;
+    if (!channel || !channel.deletable) {
+      return interaction.reply({
+        content: 'ما أقدر أحذف هذا الروم، تأكد من صلاحيات البوت.',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
     await interaction.reply({ content: 'سيتم إغلاق وحذف التذكرة خلال 5 ثوانٍ...' });
     setTimeout(() => {
-      interaction.channel.delete().catch(() => {});
+      channel.delete().catch(() => {});
     }, 5000);
   }
 });
