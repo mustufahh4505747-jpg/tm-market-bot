@@ -24,6 +24,7 @@ module.exports = {
         '• **للصرف:** عمليات الصرف والتحويل.\n' +
         '• **الدعم الفني والاستفسار:** أي استفسار قبل الشراء.'
       )
+      .setImage('https://media.discordapp.net/attachments/1582609424479027200/1583926391576072213/33b1396992846d8a.png')
       .setFooter({ text: 'TM MARKET • Orders System' })
       .setTimestamp();
 
