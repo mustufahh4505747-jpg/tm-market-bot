@@ -8,7 +8,7 @@ const {
 
 module.exports = {
   data: new SlashCommandBuilder()
-    .setName('setup-ticket')
+    .setName('order-ticket')
     .setDescription('إرسال قائمة تذاكر الطلبات في روم الطلبات')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
