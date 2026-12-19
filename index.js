@@ -76,18 +76,11 @@ client.on('messageCreate', async message => {
   if (!amount) return;
 
   const totalWithTax = Math.floor((amount * 20) / 19) + 1;
-  const taxAmount = totalWithTax - amount;
 
   const embed = new EmbedBuilder()
     .setColor(0x5865F2)
-    .setTitle('🧮 حاسبة ضريبة التحويل — TM MARKET')
-    .addFields(
-      { name: 'المبلغ المطلوب وصوله', value: `\`${amount.toLocaleString()}\``, inline: true },
-      { name: 'رسوم التحويل (الضريبة)', value: `\`${taxAmount.toLocaleString()}\``, inline: true },
-      { name: 'المبلغ الكامل للتحويل', value: `\`${totalWithTax.toLocaleString()}\``, inline: false }
-    )
-    .setFooter({ text: 'TM MARKET • Tax System' })
-    .setTimestamp();
+    .setDescription(`💰 Your Tax: \`${totalWithTax}\``)
+    .setFooter({ text: 'TM MARKET • Tax' });
 
   await message.reply({ embeds: [embed] });
 });
