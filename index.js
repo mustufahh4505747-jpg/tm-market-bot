@@ -5,6 +5,7 @@ const {
   Client,
   Collection,
   GatewayIntentBits,
+  Partials,
   REST,
   Routes,
   EmbedBuilder,
@@ -79,15 +80,20 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent
-  ]
+  ],
+  partials: [Partials.Message, Partials.Channel]
 });
 
 client.commands = new Collection();
 const transcripts = new Map();
-const liveTickets = new Map(); // channelId -> { events: [], edited: Map, deleted: [] }
+const liveTickets = new Map();
 const openTickets = new Map();
 const claimedTickets = new Map();
 const lockedTickets = new Set();
+
+function rtl(text) {
+  return `\u200F${String(text || '')}`;
+}
 
 function ensureTicketState(channelId) {
   if (!liveTickets.has(channelId)) {
@@ -236,7 +242,12 @@ function formatMessageEntry(message, liveState) {
   const author = message.author?.tag || 'Unknown';
   const authorId = message.author?.id || 'unknown';
   const content = message.content || '';
-  const attachments = [...(message.attachments?.values() || [])].map((att) => ({
+  const rawAttachments =
+    message.attachments instanceof Map
+      ? [...message.attachments.values()]
+      : [...(message.attachments?.values?.() || message.attachments || [])];
+
+  const attachments = rawAttachments.map((att) => ({
     url: att.url,
     name: att.name || 'attachment',
     isImage: Boolean(att.contentType?.startsWith('image/')) || /\.(png|jpe?g|gif|webp)$/i.test(att.url)
@@ -276,30 +287,29 @@ function buildTranscriptData(messages, meta, liveState) {
   const events = liveState?.events || [];
   const deletions = liveState?.deletions || [];
 
-  // صفحات نصية للعرض داخل ديسكورد عند الضغط على View Log
   const pages = [];
   let current = '';
 
   const headerBlock = [
-    `📌 **القسم:** ${meta.sectionLabel}`,
-    `👤 **صاحب التذكرة:** <@${meta.ownerId}>`,
-    `🔒 **أغلقها:** <@${meta.closedById}>`,
-    `📝 **السبب:** ${meta.reason || 'بدون سبب'}`,
-    `💬 **الرسائل:** ${entries.length} | 🖼 **الصور:** ${imageUrls.length} | 🗑 **المحذوفة:** ${deletions.length}`
+    rtl(`📌 **القسم:** ${meta.sectionLabel}`),
+    rtl(`👤 **صاحب التذكرة:** <@${meta.ownerId}>`),
+    rtl(`🔒 **أغلقها:** <@${meta.closedById}>`),
+    rtl(`📝 **السبب:** ${meta.reason || 'بدون سبب'}`),
+    rtl(`💬 **الرسائل:** ${entries.length} | 🖼 **الصور:** ${imageUrls.length} | 🗑 **المحذوفة:** ${deletions.length}`)
   ].join('\n');
 
   for (const e of entries) {
     const attText = e.attachments.length
-      ? '\n' + e.attachments.map((a) => `   📎 [${a.name}](${a.url})`).join('\n')
+      ? '\n' + e.attachments.map((a) => rtl(`   📎 [${a.name}](${a.url})`)).join('\n')
       : '';
     const editText = e.editHistory.length
-      ? `\n   ✏️ _تم التعديل (${e.editHistory.length}x) — آخر نص سابق:_ ${e.editHistory[e.editHistory.length - 1].oldContent || '_بدون نص_'}`
+      ? '\n' + rtl(`   ✏️ _تم التعديل (${e.editHistory.length}x) — السابق:_ ${e.editHistory[e.editHistory.length - 1].oldContent || '_بدون نص_'}`)
       : '';
     const embText = e.embedsSummary.length
-      ? '\n' + e.embedsSummary.map((em) => `   📦 Embed: ${em.title || em.description || 'محتوى'}`).join('\n')
+      ? '\n' + e.embedsSummary.map((em) => rtl(`   📦 Embed: ${em.title || em.description || 'محتوى'}`)).join('\n')
       : '';
 
-    const line = `**[${e.time}] ${e.author}:** ${e.content || '_بدون نص_'}${attText}${editText}${embText}`;
+    const line = rtl(`\`[${e.time}]\` **${e.author}:** ${e.content || '_بدون نص_'}${attText}${editText}${embText}`);
     if ((current + '\n\n' + line).length > 1800) {
       pages.push(current);
       current = line;
@@ -310,9 +320,9 @@ function buildTranscriptData(messages, meta, liveState) {
 
   if (deletions.length) {
     const delSection =
-      '**🗑 رسائل تم حذفها داخل التذكرة:**\n' +
+      rtl('**🗑 رسائل تم حذفها داخل التذكرة:**\n') +
       deletions
-        .map((d) => `• [${d.time}] **${d.author}:** ${d.content || '_بدون نص_'}`)
+        .map((d) => rtl(`• \`[${d.time}]\` **${d.author}:** ${d.content || '_بدون نص_'}`))
         .join('\n');
     if ((current + '\n\n' + delSection).length > 1800) {
       if (current) pages.push(current);
@@ -324,8 +334,8 @@ function buildTranscriptData(messages, meta, liveState) {
 
   if (events.length) {
     const evSection =
-      '**⚡ سجل الأحداث داخل التذكرة:**\n' +
-      events.map((ev) => `• [${ev.time}] ${ev.text}`).join('\n');
+      rtl('**⚡ سجل الأحداث داخل التذكرة:**\n') +
+      events.map((ev) => rtl(`• \`[${ev.time}]\` ${ev.text}`)).join('\n');
     if ((current + '\n\n' + evSection).length > 1800) {
       if (current) pages.push(current);
       current = evSection;
@@ -354,7 +364,6 @@ function buildTranscriptData(messages, meta, liveState) {
     return emb;
   });
 
-  // ملف HTML لعرض كل الرسائل والصور والتعديلات والمحذوفات والأحداث
   const htmlMessages = entries
     .map((e) => {
       const imgs = e.attachments
@@ -473,7 +482,6 @@ async function loadTranscriptEntry(transcriptId) {
     const raw = await fsp.readFile(filePath, 'utf8');
     const data = JSON.parse(raw);
 
-    // إعادة بناء الصفحات من البيانات المحفوظة
     const syntheticMessages = (data.entries || []).map((e) => ({
       id: e.id,
       createdTimestamp: Date.parse(e.time.replace(' ', 'T') + ':00Z') || Date.now(),
@@ -843,37 +851,12 @@ client.on('interactionCreate', async (interaction) => {
             .setCustomId(`tm_log_page:${transcriptId}:next`)
             .setLabel('التالي')
             .setStyle(ButtonStyle.Secondary)
-            .setDisabled(entry.page >= entry.pageEmbeds.length - 1),
-          new ButtonBuilder()
-            .setCustomId(`tm_log_html:${transcriptId}`)
-            .setLabel('تحميل HTML')
-            .setEmoji('🌐')
-            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page >= entry.pageEmbeds.length - 1)
         );
 
         await interaction.reply({
           embeds: [entry.pageEmbeds[entry.page]],
-          components: [navRow],
-          flags: MessageFlags.Ephemeral
-        });
-        return;
-      }
-
-      if (interaction.customId.startsWith('tm_log_html:')) {
-        const transcriptId = interaction.customId.slice('tm_log_html:'.length);
-        const entry = await loadTranscriptEntry(transcriptId);
-        if (!entry?.htmlContent) {
-          await interaction.reply({ content: 'ملف السجل غير متوفر.', flags: MessageFlags.Ephemeral });
-          return;
-        }
-
-        const file = new AttachmentBuilder(Buffer.from(entry.htmlContent, 'utf8'), {
-          name: `transcript-${sanitizeChannelName(entry.meta?.channelName, 'ticket')}.html`
-        });
-
-        await interaction.reply({
-          content: 'نسخة HTML الكاملة للتذكرة:',
-          files: [file],
+          components: entry.pageEmbeds.length > 1 ? [navRow] : [],
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -939,12 +922,7 @@ client.on('interactionCreate', async (interaction) => {
             .setCustomId(`tm_log_page:${transcriptId}:next`)
             .setLabel('التالي')
             .setStyle(ButtonStyle.Secondary)
-            .setDisabled(entry.page >= entry.pageEmbeds.length - 1),
-          new ButtonBuilder()
-            .setCustomId(`tm_log_html:${transcriptId}`)
-            .setLabel('تحميل HTML')
-            .setEmoji('🌐')
-            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(entry.page >= entry.pageEmbeds.length - 1)
         );
 
         await interaction.update({
