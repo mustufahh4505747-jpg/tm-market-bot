@@ -8,7 +8,6 @@ const {
   Routes,
   EmbedBuilder,
   ActionRowBuilder,
-  StringSelectMenuBuilder,
   ButtonBuilder,
   ButtonStyle,
   ModalBuilder,
@@ -19,7 +18,7 @@ const {
   MessageFlags
 } = require('discord.js');
 
-const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
+const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583899305641508945';
 
 const SECTIONS = {
   discord_products: { label: 'منتجات الدسكورد', prefix: 'discord', isOrder: true },
@@ -39,73 +38,6 @@ const client = new Client({
 client.commands = new Collection();
 const transcripts = new Map();
 const openTickets = new Map();
-
-// ═══════════════════════════════════════════════════════
-// 🔔 نظام مراقبة الرومات (Auto Message System)
-// ═══════════════════════════════════════════════════════
-
-const AUTO_IMAGE_URL = 'https://cdn.discordapp.com/attachments/1582609424479027200/1583933757478412388/tmmm.webp';
-
-const imageOnlyChannels = new Set([
-  '1583607964240183437',
-  '1583608002420932789',
-  '1583714092609441883',
-  '1583608447574999142',
-  '1583608558279196815',
-  '1583609939572555806',
-  '1583605564796043325',
-  '1583605660237692978',
-  '1583594936022995005'
-]);
-
-const deleteAndResendChannels = new Set([
-  '1583608410417664174',
-  '1583608482140262420',
-  '1583608517665755236'
-]);
-
-client.on('messageCreate', async (message) => {
-  if (message.author.bot) return;
-
-  const channelId = message.channel.id;
-
-  // المجموعة 1: صورة فقط بعد كل مسج (بدون مسح)
-  if (imageOnlyChannels.has(channelId)) {
-    await message.channel.send({
-      files: [{ attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' }]
-    }).catch(console.error);
-    return;
-  }
-
-  // المجموعة 2: مسح + إعادة إرسال من البوت + صورة
-  if (deleteAndResendChannels.has(channelId)) {
-    const sendOptions = {
-      files: [{ attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' }]
-    };
-
-    if (message.content && message.content.trim() !== '') {
-      sendOptions.content = message.content;
-    }
-
-    if (message.attachments.size > 0) {
-      sendOptions.files = [
-        { attachment: AUTO_IMAGE_URL, name: 'tmmm.webp' },
-        ...message.attachments.map(a => ({
-          attachment: a.url,
-          name: a.name
-        }))
-      ];
-    }
-
-    await message.channel.send(sendOptions).catch(console.error);
-    await message.delete().catch(() => {});
-    return;
-  }
-});
-
-// ═══════════════════════════════════════════════════════
-// 📂 تحميل الأوامر (نظام التذاكر - لم يتغير)
-// ═══════════════════════════════════════════════════════
 
 function loadCommands() {
   const commandsPath = path.join(__dirname, 'commands');
