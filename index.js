@@ -11,7 +11,6 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  AttachmentBuilder,
   MessageFlags,
   Events
 } = require('discord.js');
@@ -48,15 +47,8 @@ const CATEGORY_MAP = {
   support: { slug: 'دعم-فني', title: 'دعم فني' }
 };
 
-const transcriptCache = new Map();
-
-function escapeHtml(text) {
-  return String(text || '')
-    .replace(/&/g, '&')
-    .replace(/</g, '<')
-    .replace(/>/g, '>')
-    .replace(/"/g, '"');
-}
+// تخزين صفحات التذكرة للعرض التفاعلي داخل ديسكورد
+const transcriptStore = new Map();
 
 function cleanChannelName(input) {
   const cleaned = String(input || '')
@@ -154,50 +146,69 @@ function buildControlRows(claimedById = null) {
   return [row1, row2];
 }
 
-function buildHtmlTranscript(channel, messages, meta) {
+function buildTranscriptPages(channelName, categoryTitle, reason, messages) {
   const sorted = [...messages.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  const rows = sorted.map(msg => {
-    const time = new Date(msg.createdTimestamp).toLocaleString('ar-IQ');
-    const author = escapeHtml(msg.author?.tag || 'Unknown');
-    const content = escapeHtml(msg.content || '[مرفق / Embed]');
-    const attachments = msg.attachments?.size
-      ? `<div class="att">${[...msg.attachments.values()]
-          .map(a => `<a href="${escapeHtml(a.url)}">${escapeHtml(a.name)}</a>`)
-          .join(' | ')}</div>`
-      : '';
+  const formatted = sorted.map(msg => {
+    const unix = Math.floor(msg.createdTimestamp / 1000);
+    const author = msg.author ? `<@${msg.author.id}>` : 'Unknown';
+    let body = msg.content ? msg.content.trim() : '';
 
-    return `
-      <div class="msg">
-        <div class="meta"><strong>${author}</strong> <span>${escapeHtml(time)}</span></div>
-        <div class="body">${content}</div>
-        ${attachments}
-      </div>
-    `;
-  }).join('\n');
+    if (!body && msg.embeds?.length) {
+      const e = msg.embeds[0];
+      body = `[Embed] ${e.title || ''} ${e.description || ''}`.trim();
+    }
+    if (msg.attachments?.size) {
+      const files = [...msg.attachments.values()].map(a => a.url).join('\n');
+      body = `${body}\n${files}`.trim();
+    }
+    if (!body) body = '[رسالة فارغة]';
 
-  return `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="UTF-8" />
-<title>Ticket Log - ${escapeHtml(channel.name)}</title>
-<style>
-  body { font-family: Tahoma, Arial, sans-serif; background: #1e1f22; color: #f2f3f5; margin: 0; padding: 24px; }
-  .header { background: #2b2d31; padding: 16px; border-radius: 10px; margin-bottom: 18px; border: 1px solid #3f4147; }
-  .msg { background: #2b2d31; padding: 12px 14px; border-radius: 8px; margin-bottom: 10px; border-right: 3px solid #5865f2; }
-  .meta { font-size: 12px; color: #b5bac1; margin-bottom: 6px; display: flex; justify-content: space-between; }
-  .body { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
-  .att { margin-top: 6px; font-size: 12px; }
-  .att a { color: #00a8fc; }
-</style>
-</head>
-<body>
-  <div class="header">
-    <h2>Ticket Log: #${escapeHtml(channel.name)}</h2>
-    <div>القسم: ${escapeHtml(meta.categoryTitle)} | السبب: ${escapeHtml(meta.reason)}</div>
-  </div>
-  ${rows || '<div class="msg">لا توجد رسائل مسجلة.</div>'}
-</body>
-</html>`;
+    const safeBody = body.length > 350 ? `${body.slice(0, 347)}...` : body;
+    return `**${author}** • <t:${unix}:t>\n${safeBody}`;
+  });
+
+  if (formatted.length === 0) {
+    return ['لا توجد رسائل داخل هذه التذكرة.'];
+  }
+
+  const pages = [];
+  const perPage = 8;
+  for (let i = 0; i < formatted.length; i += perPage) {
+    const chunk = formatted.slice(i, i + perPage).join('\n\n──────────────\n\n');
+    pages.push(
+      `**Ticket:** \`#${channelName}\` | **القسم:** ${categoryTitle} | **السبب:** ${reason}\n\n${chunk}`
+    );
+  }
+  return pages;
+}
+
+function buildTranscriptEmbed(logId, pageIndex) {
+  const data = transcriptStore.get(logId);
+  const pages = data.pages;
+  const total = pages.length;
+  const safeIndex = Math.max(0, Math.min(pageIndex, total - 1));
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865F2)
+    .setTitle(`💬 Ticket Log — #${data.channelName}`)
+    .setDescription(pages[safeIndex].slice(0, 4000))
+    .setFooter({ text: `TM MARKET • صفحة ${safeIndex + 1} من ${total}` })
+    .setTimestamp();
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`tm_log_page_${logId}_${safeIndex - 1}`)
+      .setLabel('◀ السابق')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(safeIndex === 0),
+    new ButtonBuilder()
+      .setCustomId(`tm_log_page_${logId}_${safeIndex + 1}`)
+      .setLabel('التالي ▶')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(safeIndex >= total - 1)
+  );
+
+  return { embeds: [embed], components: [row] };
 }
 
 async function findExistingOrderTicket(guild, userId) {
@@ -224,32 +235,25 @@ async function sendTicketLog(guild, channel, messages, payload) {
 
     if (!logChannel || logChannel.type !== ChannelType.GuildText) return;
 
-    const transcriptId = `${channel.id}-${Date.now()}`;
-    const sorted = [...messages.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-    const previewLines = sorted.slice(-25).map(m => {
-      const time = new Date(m.createdTimestamp).toLocaleTimeString('ar-IQ', {
-        hour: '2-digit',
-        minute: '2-digit'
-      });
-      return `[${time}] ${m.author?.username || 'User'}: ${m.content || '[مرفق/Embed]'}`;
-    });
+    const logId = `${Date.now()}`;
+    const pages = buildTranscriptPages(
+      payload.channelName,
+      payload.categoryTitle,
+      payload.reason,
+      messages
+    );
 
-    transcriptCache.set(transcriptId, {
-      channelName: channel.name,
+    transcriptStore.set(logId, {
+      channelName: payload.channelName,
       categoryTitle: payload.categoryTitle,
       reason: payload.reason,
-      lines: previewLines
+      pages
     });
-    setTimeout(() => transcriptCache.delete(transcriptId), 1000 * 60 * 60 * 24);
-
-    const html = buildHtmlTranscript(channel, messages, payload);
-    const file = new AttachmentBuilder(Buffer.from(html, 'utf8'), {
-      name: `ticket-log-${cleanChannelName(channel.name)}.html`
-    });
+    setTimeout(() => transcriptStore.delete(logId), 1000 * 60 * 60 * 24 * 3);
 
     const embed = new EmbedBuilder()
       .setColor(0xED4245)
-      .setTitle('📁 Ticket Log — سجل إغلاق تذكرة')
+      .setTitle('📁 سجل إغلاق تذكرة')
       .addFields(
         { name: 'اسم التذكرة', value: `\`${payload.channelName}\``, inline: true },
         { name: 'القسم', value: payload.categoryTitle, inline: true },
@@ -262,19 +266,18 @@ async function sendTicketLog(guild, channel, messages, payload) {
           inline: false
         }
       )
-      .setFooter({ text: `TM MARKET • Ticket Log • ${messages.size} رسالة` })
+      .setFooter({ text: `TM MARKET • ${messages.size} رسالة` })
       .setTimestamp();
 
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
-        .setCustomId(`tm_view_log_${transcriptId}`)
-        .setLabel('View Ticket Log')
+        .setCustomId(`tm_open_log_${logId}`)
+        .setLabel('Ticket Log')
         .setStyle(ButtonStyle.Primary)
     );
 
     await logChannel.send({
       embeds: [embed],
-      files: [file],
       components: [row]
     });
   } catch (err) {
@@ -389,30 +392,36 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (interaction.isButton()) {
-      if (interaction.customId.startsWith('tm_view_log_')) {
-        const transcriptId = interaction.customId.replace('tm_view_log_', '');
-        const data = transcriptCache.get(transcriptId);
-
-        if (!data) {
+      // فتح سجل التذكرة كعرض تفاعلي داخل ديسكورد
+      if (interaction.customId.startsWith('tm_open_log_')) {
+        const logId = interaction.customId.replace('tm_open_log_', '');
+        if (!transcriptStore.has(logId)) {
           await interaction.reply({
-            content: 'انتهت صلاحية العرض السريع؛ افتح ملف HTML المرفق في نفس الرسالة.',
+            content: 'انتهت مدة حفظ العرض التفاعلي لهذه التذكرة.',
             flags: MessageFlags.Ephemeral
           });
           return;
         }
+        const view = buildTranscriptEmbed(logId, 0);
+        await interaction.reply({ ...view, flags: MessageFlags.Ephemeral });
+        return;
+      }
 
-        const text = data.lines.join('\n').slice(0, 3800) || 'لا توجد رسائل.';
-        const previewEmbed = new EmbedBuilder()
-          .setColor(0x5865F2)
-          .setTitle(`Ticket Log — #${data.channelName}`)
-          .setDescription(
-            `**القسم:** ${data.categoryTitle}\n**السبب:** ${data.reason}\n\n\`\`\`text\n${text}\n\`\`\``
-          );
+      // تقليب صفحات سجل التذكرة
+      if (interaction.customId.startsWith('tm_log_page_')) {
+        const parts = interaction.customId.replace('tm_log_page_', '').split('_');
+        const pageIndex = Number(parts.pop());
+        const logId = parts.join('_');
 
-        await interaction.reply({
-          embeds: [previewEmbed],
-          flags: MessageFlags.Ephemeral
-        });
+        if (!transcriptStore.has(logId)) {
+          await interaction.reply({
+            content: 'انتهت مدة حفظ العرض التفاعلي لهذه التذكرة.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+        const view = buildTranscriptEmbed(logId, pageIndex);
+        await interaction.update(view);
         return;
       }
 
@@ -548,6 +557,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const reason = interaction.fields.getTextInputValue('tm_close_reason')?.trim() || 'لم يُذكر سبب';
       const parsed = parseTicketTopic(channel.topic);
       const categoryTitle = (CATEGORY_MAP[parsed.categoryKey] || { title: 'طلب' }).title;
+      const channelName = channel.name;
 
       const messages = await channel.messages.fetch({ limit: 100 }).catch(() => new Collection());
 
@@ -556,6 +566,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       });
 
       await sendTicketLog(interaction.guild, channel, messages, {
+        channelName,
         ownerId: parsed.ownerId,
         closedById: interaction.user.id,
         reason,
