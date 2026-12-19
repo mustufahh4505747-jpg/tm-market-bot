@@ -1,463 +1,330 @@
-const fs = require('fs');
-const path = require('path');
 const {
   Client,
-  Collection,
   GatewayIntentBits,
-  REST,
-  Routes,
-  EmbedBuilder,
+  Collection,
   ChannelType,
-  PermissionFlagsBits,
+  PermissionsBitField,
+  EmbedBuilder,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  MessageFlags
+  MessageFlags,
+  Events
 } = require('discord.js');
+const fs = require('fs');
+const path = require('path');
 
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
-  ]
+  intents: [GatewayIntentBits.Guilds]
 });
 
 client.commands = new Collection();
 const commandsPath = path.join(__dirname, 'commands');
-const commandFiles = fs.existsSync(commandsPath)
-  ? fs.readdirSync(commandsPath).filter(f => f.endsWith('.js'))
-  : [];
-
-const commandsData = [];
-for (const file of commandFiles) {
-  const command = require(path.join(commandsPath, file));
-  if (command?.data && command?.execute) {
-    client.commands.set(command.data.name, command);
-    commandsData.push(command.data.toJSON());
-  }
-}
-
-// تخزين مؤقت لمعرف المستلم لكل روم تذكرة
-const claimedTickets = new Map();
-
-client.once('ready', async () => {
-  console.log(`TM MARKET Bot online as ${client.user.tag}`);
-
-  const token = process.env.DISCORD_TOKEN;
-  const clientId = process.env.CLIENT_ID;
-  if (token && clientId && commandsData.length > 0) {
-    try {
-      const rest = new REST({ version: '10' }).setToken(token);
-      await rest.put(Routes.applicationCommands(clientId), { body: commandsData });
-      console.log('Slash commands registered.');
-    } catch (err) {
-      console.error('Failed to register commands:', err);
+if (fs.existsSync(commandsPath)) {
+  for (const file of fs.readdirSync(commandsPath).filter(f => f.endsWith('.js'))) {
+    const command = require(path.join(commandsPath, file));
+    if (command?.data?.name) {
+      client.commands.set(command.data.name, command);
     }
   }
-});
-
-function parseAmountToBigInt(raw) {
-  if (typeof raw !== 'string') return null;
-  const cleaned = raw.trim().toLowerCase().replace(/,/g, '');
-  if (!cleaned || cleaned.length > 32) return null;
-
-  const match = cleaned.match(/^(\d+)(?:\.(\d+))?([kmb])?$/);
-  if (!match) return null;
-
-  const intPart = match[1];
-  const fracPart = match[2] || '';
-  const suffix = match[3] || '';
-
-  const suffixExp = suffix === 'k' ? 3 : suffix === 'm' ? 6 : suffix === 'b' ? 9 : 0;
-  const scale = fracPart.length;
-
-  if (suffixExp >= scale) {
-    const combined = BigInt(intPart + fracPart);
-    const factor = 10n ** BigInt(suffixExp - scale);
-    const result = combined * factor;
-    return result > 0n ? result : null;
-  }
-
-  const combined = BigInt(intPart + fracPart.slice(0, suffixExp));
-  return combined > 0n ? combined : null;
 }
 
-function calculateProBotTax(amountBigInt) {
-  const total = (amountBigInt * 20n + 18n) / 19n;
-  return total.toString();
-}
+const CATEGORY_MAP = {
+  discord_products: { slug: 'منتجات-دسكورد', title: 'منتجات دسكورد' },
+  subscriptions: { slug: 'اشتراك', title: 'اشتراك' },
+  exchange: { slug: 'صرف', title: 'صرف' },
+  support: { slug: 'دعم-فني', title: 'دعم فني' }
+};
 
-async function resolveSellerRole(guild) {
-  if (!guild) return null;
-  const envRoleId = process.env.SELLER_ROLE_ID || process.env.STAFF_ROLE_ID;
-  if (envRoleId) {
-    const role = guild.roles.cache.get(envRoleId) || await guild.roles.fetch(envRoleId).catch(() => null);
-    if (role) return role;
-  }
-  await guild.roles.fetch().catch(() => null);
-  return guild.roles.cache.find(r => r.name.trim().toLowerCase() === 'seller') || null;
-}
-
-function isSellerOrAdmin(interaction, sellerRole) {
-  if (!interaction.member) return false;
-  if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
-  if (!sellerRole) return false;
-  const roles = interaction.member.roles;
-  if (!roles) return false;
-  if (Array.isArray(roles)) return roles.includes(sellerRole.id);
-  return roles.cache?.has(sellerRole.id) || false;
-}
-
-function buildTicketControls(claimedById = null, disabledAll = false) {
-  const claimBtn = new ButtonBuilder()
-    .setCustomId('claim_ticket')
-    .setLabel('استلام التذكرة')
-    .setStyle(ButtonStyle.Success)
-    .setEmoji('✅')
-    .setDisabled(disabledAll || Boolean(claimedById));
-
-  const unclaimBtn = new ButtonBuilder()
-    .setCustomId('unclaim_ticket')
-    .setLabel('إلغاء الاستلام')
-    .setStyle(ButtonStyle.Secondary)
-    .setEmoji('↩️')
-    .setDisabled(disabledAll || !claimedById);
-
-  const renameBtn = new ButtonBuilder()
-    .setCustomId('rename_ticket')
-    .setLabel('تغيير الاسم')
-    .setStyle(ButtonStyle.Primary)
-    .setEmoji('✏️')
-    .setDisabled(disabledAll);
-
-  const closeBtn = new ButtonBuilder()
-    .setCustomId('close_ticket')
-    .setLabel('إغلاق التذكرة')
-    .setStyle(ButtonStyle.Danger)
-    .setEmoji('🔒')
-    .setDisabled(disabledAll);
-
-  return new ActionRowBuilder().addComponents(claimBtn, unclaimBtn, renameBtn, closeBtn);
-}
-
-function sanitizeChannelName(raw, fallback = 'ticket') {
-  const ascii = raw
+function cleanChannelName(input) {
+  const cleaned = String(input || '')
+    .trim()
     .toLowerCase()
     .replace(/\s+/g, '-')
-    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/[^\p{L}\p{N}-]/gu, '')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
-  return (ascii || fallback).slice(0, 95);
+
+  return cleaned.slice(0, 95) || 'تذكرة';
 }
 
-async function createTicketChannel(interaction, label, targetRoleMode = 'seller') {
-  const safeUser = sanitizeChannelName(interaction.user.username, 'user').slice(0, 20);
-  const channelName = sanitizeChannelName(`ticket-${label}-${safeUser}`, 'ticket');
-
-  const sellerRole = await resolveSellerRole(interaction.guild);
-  const adminRoleId = process.env.STAFF_ROLE_ID || process.env.ADMIN_ROLE_ID;
-
-  const permissionOverwrites = [
-    { id: interaction.guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-    {
-      id: interaction.user.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.AttachFiles
-      ]
-    }
-  ];
-
-  const activeRole = targetRoleMode === 'seller'
-    ? sellerRole
-    : (adminRoleId ? { id: adminRoleId } : sellerRole);
-
-  if (activeRole?.id) {
-    permissionOverwrites.push({
-      id: activeRole.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.ManageChannels
-      ]
-    });
+function isStaffOrOwner(member, ownerId) {
+  if (!member) return false;
+  if (member.id === ownerId) return true;
+  if (member.permissions?.has(PermissionsBitField.Flags.Administrator)) return true;
+  if (process.env.SELLER_ROLE_ID && member.roles?.cache?.has(process.env.SELLER_ROLE_ID)) {
+    return true;
   }
+  return false;
+}
 
-  const ticketChannel = await interaction.guild.channels.create({
-    name: channelName,
-    type: ChannelType.GuildText,
-    parent: process.env.TICKET_CATEGORY_ID || undefined,
-    permissionOverwrites
-  });
+function isStaffOnly(member) {
+  if (!member) return false;
+  if (member.permissions?.has(PermissionsBitField.Flags.Administrator)) return true;
+  if (process.env.SELLER_ROLE_ID && member.roles?.cache?.has(process.env.SELLER_ROLE_ID)) {
+    return true;
+  }
+  return false;
+}
 
-  const mentionTarget = activeRole?.id ? `<@&${activeRole.id}>` : '';
-  const welcomeEmbed = new EmbedBuilder()
+function buildTicketEmbed(userId, categoryTitle, claimedById = null) {
+  const statusText = claimedById
+    ? `تم الاستلام بواسطة <@${claimedById}>.`
+    : 'بانتظار الاستلام.';
+
+  return new EmbedBuilder()
     .setColor(0x2B2D31)
-    .setTitle(`🎫 تذكرة جديدة — ${label.replace(/-/g, ' ')}`)
+    .setTitle(`🎫 ${categoryTitle} — تذكرة جديدة`)
     .setDescription(
-      `أهلاً بك ${interaction.user} في **TM MARKET**!\n\n` +
-      `• الحالة: **بانتظار الاستلام**\n` +
+      `أهلاً بك <@${userId}> في **TM MARKET**!\n\n` +
+      `• **الحالة:** ${statusText}\n` +
       `• يرجى كتابة تفاصيل طلبك أو استفسارك بوضوح.\n` +
-      `• أزرار التحكم بالأسفل مخصصة لرتبة **Seller** / الإدارة.`
+      `• أزرار التحكم بالأسفل مخصصة للإدارة / Seller.`
     )
     .setFooter({ text: 'TM MARKET • Tickets' })
     .setTimestamp();
-
-  await ticketChannel.send({
-    content: mentionTarget ? `${interaction.user} ${mentionTarget}` : `${interaction.user}`,
-    embeds: [welcomeEmbed],
-    components: [buildTicketControls(null, false)]
-  });
-
-  return ticketChannel;
 }
 
-client.on('messageCreate', async message => {
-  if (message.author.bot || !message.guild) return;
+function buildControlRows(claimedById = null) {
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('tm_ticket_claim')
+      .setLabel('استلام التذكرة')
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(Boolean(claimedById)),
+    new ButtonBuilder()
+      .setCustomId('tm_ticket_unclaim')
+      .setLabel('إلغاء الاستلام')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(!claimedById),
+    new ButtonBuilder()
+      .setCustomId('tm_ticket_rename')
+      .setLabel('تغيير الاسم')
+      .setStyle(ButtonStyle.Primary)
+  );
 
-  const taxChannelId = process.env.TAX_CHANNEL_ID;
-  if (!taxChannelId || message.channel.id !== taxChannelId) return;
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('tm_ticket_close')
+      .setLabel('إغلاق التذكرة')
+      .setStyle(ButtonStyle.Danger)
+  );
 
-  const amount = parseAmountToBigInt(message.content);
-  if (!amount) return;
+  return [row1, row2];
+}
 
-  const totalWithTax = calculateProBotTax(amount);
+client.once(Events.ClientReady, async () => {
+  console.log(`Logged in as ${client.user.tag}`);
 
-  await message.reply({
-    content: `> your tax \`${totalWithTax}\``,
-    allowedMentions: { repliedUser: false }
-  }).catch(err => console.error('Tax reply error:', err));
+  if (process.env.GUILD_ID && client.application) {
+    try {
+      const body = client.commands.map(cmd => cmd.data.toJSON());
+      await client.application.commands.set(body, process.env.GUILD_ID);
+      console.log(`Synced ${body.length} guild commands.`);
+    } catch (err) {
+      console.error('Command sync error:', err);
+    }
+  }
 });
 
-client.on('interactionCreate', async interaction => {
-  if (!interaction.guild) return;
-
-  if (interaction.isChatInputCommand()) {
-    const command = client.commands.get(interaction.commandName);
-    if (!command) return;
-
-    try {
+client.on(Events.InteractionCreate, async (interaction) => {
+  try {
+    if (interaction.isChatInputCommand()) {
+      const command = client.commands.get(interaction.commandName);
+      if (!command) return;
       await command.execute(interaction);
-    } catch (err) {
-      console.error(err);
-      const payload = { content: 'صار خطأ أثناء تنفيذ الأمر.', flags: MessageFlags.Ephemeral };
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp(payload).catch(() => {});
-      } else {
-        await interaction.reply(payload).catch(() => {});
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId === 'tm_ticket_select') {
+      const chosen = interaction.values[0];
+
+      if (chosen === 'reset_menu') {
+        await interaction.reply({
+          content: 'تمت إعادة ضبط القائمة.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      const cat = CATEGORY_MAP[chosen] || { slug: 'طلب', title: 'طلب' };
+      const userPart = cleanChannelName(interaction.user.username);
+      const channelName = cleanChannelName(`${cat.slug}-${userPart}`);
+
+      const overwrites = [
+        {
+          id: interaction.guild.roles.everyone.id,
+          deny: [PermissionsBitField.Flags.ViewChannel]
+        },
+        {
+          id: interaction.user.id,
+          allow: [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.SendMessages,
+            PermissionsBitField.Flags.ReadMessageHistory
+          ]
+        },
+        {
+          id: client.user.id,
+          allow: [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.SendMessages,
+            PermissionsBitField.Flags.ManageChannels
+          ]
+        }
+      ];
+
+      if (process.env.SELLER_ROLE_ID) {
+        overwrites.push({
+          id: process.env.SELLER_ROLE_ID,
+          allow: [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.SendMessages,
+            PermissionsBitField.Flags.ReadMessageHistory
+          ]
+        });
+      }
+
+      const ticketChannel = await interaction.guild.channels.create({
+        name: channelName,
+        type: ChannelType.GuildText,
+        parent: process.env.TICKET_CATEGORY_ID || null,
+        topic: `owner:${interaction.user.id}|category:${chosen}|claimed:none`,
+        permissionOverwrites: overwrites
+      });
+
+      const embed = buildTicketEmbed(interaction.user.id, cat.title, null);
+      await ticketChannel.send({
+        content: `<@${interaction.user.id}>${process.env.SELLER_ROLE_ID ? ` <@&${process.env.SELLER_ROLE_ID}>` : ''}`,
+        embeds: [embed],
+        components: buildControlRows(null)
+      });
+
+      await interaction.reply({
+        content: `تم فتح تذكرتك: ${ticketChannel}`,
+        flags: MessageFlags.Ephemeral
+      });
+      return;
+    }
+
+    if (interaction.isButton()) {
+      const channel = interaction.channel;
+      if (!channel || channel.type !== ChannelType.GuildText) return;
+
+      const topic = channel.topic || '';
+      const ownerMatch = topic.match(/owner:(\d+)/);
+      const catMatch = topic.match(/category:([a-z_]+)/);
+      const claimedMatch = topic.match(/claimed:(\d+|none)/);
+
+      const ownerId = ownerMatch ? ownerMatch[1] : null;
+      const categoryKey = catMatch ? catMatch[1] : 'support';
+      const categoryTitle = (CATEGORY_MAP[categoryKey] || { title: 'طلب' }).title;
+      let claimedById = claimedMatch && claimedMatch[1] !== 'none' ? claimedMatch[1] : null;
+
+      if (interaction.customId === 'tm_ticket_claim') {
+        if (!isStaffOnly(interaction.member)) {
+          await interaction.reply({
+            content: 'هذا الزر مخصص للإدارة / Seller فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+        claimedById = interaction.user.id;
+        await channel.setTopic(`owner:${ownerId || '0'}|category:${categoryKey}|claimed:${claimedById}`);
+        await interaction.message.edit({
+          embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, claimedById)],
+          components: buildControlRows(claimedById)
+        });
+        await interaction.reply({ content: 'تم استلام التذكرة.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (interaction.customId === 'tm_ticket_unclaim') {
+        if (!isStaffOnly(interaction.member)) {
+          await interaction.reply({
+            content: 'هذا الزر مخصص للإدارة / Seller فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+        claimedById = null;
+        await channel.setTopic(`owner:${ownerId || '0'}|category:${categoryKey}|claimed:none`);
+        await interaction.message.edit({
+          embeds: [buildTicketEmbed(ownerId || interaction.user.id, categoryTitle, null)],
+          components: buildControlRows(null)
+        });
+        await interaction.reply({ content: 'تم إلغاء الاستلام.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (interaction.customId === 'tm_ticket_rename') {
+        if (!isStaffOrOwner(interaction.member, ownerId)) {
+          await interaction.reply({
+            content: 'لا تملك صلاحية تغيير اسم هذه التذكرة.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId('tm_rename_modal')
+          .setTitle('تغيير اسم التذكرة');
+
+        const input = new TextInputBuilder()
+          .setCustomId('tm_new_name')
+          .setLabel('الاسم الجديد (عربي / إنجليزي / أرقام / -)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+          .setMaxLength(90);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.customId === 'tm_ticket_close') {
+        if (!isStaffOrOwner(interaction.member, ownerId)) {
+          await interaction.reply({
+            content: 'لا تملك صلاحية إغلاق هذه التذكرة.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+        await interaction.reply({ content: 'سيتم إغلاق التذكرة خلال 3 ثوانٍ...' });
+        setTimeout(() => channel.delete().catch(() => {}), 3000);
       }
     }
-    return;
-  }
 
-  if (interaction.isButton() && interaction.customId === 'open_admin_ticket') {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
-    try {
-      const ticketChannel = await createTicketChannel(interaction, 'admin', 'admin');
-      await interaction.editReply({ content: `تم فتح تذكرتك للإدارة: ${ticketChannel}` });
-    } catch (err) {
-      console.error(err);
-      await interaction.editReply({
-        content: 'تعذر فتح التذكرة، تأكد أن البوت عنده صلاحية Manage Channels.'
-      }).catch(() => {});
-    }
-    return;
-  }
+    if (interaction.isModalSubmit() && interaction.customId === 'tm_rename_modal') {
+      const rawName = interaction.fields.getTextInputValue('tm_new_name');
+      const finalName = cleanChannelName(rawName);
 
-  if (interaction.isStringSelectMenu() && interaction.customId === 'tm_ticket_select') {
-    const choice = interaction.values[0];
-    if (choice === 'reset_menu') {
-      return interaction.reply({
-        content: 'تم تحديث القائمة، تقدر تختار قسم آخر الآن.',
+      await interaction.channel.setName(finalName);
+      await interaction.reply({
+        content: `تم تغيير اسم التذكرة إلى: **${finalName}**`,
         flags: MessageFlags.Ephemeral
       });
     }
+  } catch (err) {
+    console.error('Interaction error:', err);
+    const code = err?.code ?? err?.rawError?.code;
+    const status = err?.status ?? err?.rawError?.status;
 
-    const categoryNames = {
-      discord_products: 'discord-products',
-      subscriptions: 'subscriptions',
-      exchange: 'exchange',
-      support: 'support'
-    };
+    const msg =
+      status === 429
+        ? 'تعذر تغيير الاسم بسبب حد التعديل السريع من ديسكورد (مرتين كل 10 دقائق).'
+        : code === 50035
+          ? 'الاسم غير صالح أو لا يمكن تطبيقه على هذا النوع من الرومات.'
+          : 'حدث خطأ أثناء تنفيذ العملية.';
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
-    try {
-      const ticketChannel = await createTicketChannel(interaction, categoryNames[choice] || 'order', 'seller');
-      await interaction.editReply({ content: `تم فتح تذكرتك بنجاح: ${ticketChannel}` });
-    } catch (err) {
-      console.error(err);
-      await interaction.editReply({
-        content: 'تعذر فتح التذكرة، تأكد أن البوت عنده صلاحية Manage Channels.'
-      }).catch(() => {});
+    if (interaction.replied || interaction.deferred) {
+      await interaction.followUp({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
+    } else {
+      await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
     }
-    return;
-  }
-
-  if (interaction.isButton() && interaction.customId === 'claim_ticket') {
-    const sellerRole = await resolveSellerRole(interaction.guild);
-    if (!isSellerOrAdmin(interaction, sellerRole)) {
-      return interaction.reply({
-        content: 'هذا الزر مخصص لرتبة **Seller** أو الإدارة فقط.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const currentClaimer = claimedTickets.get(interaction.channel.id);
-    if (currentClaimer) {
-      return interaction.reply({
-        content: `التذكرة مستلمة بالفعل بواسطة <@${currentClaimer}>.`,
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    claimedTickets.set(interaction.channel.id, interaction.user.id);
-
-    const oldEmbed = interaction.message.embeds[0];
-    const updatedEmbed = EmbedBuilder.from(oldEmbed || new EmbedBuilder())
-      .setDescription(
-        `تم استلام التذكرة بواسطة ${interaction.user} (**Seller**).\n\n` +
-        `• الحالة: **مستلمة**\n` +
-        `• لإلغاء الاستلام أو تغيير الاسم أو الإغلاق استخدم الأزرار بالأسفل.`
-      );
-
-    await interaction.message.edit({
-      embeds: [updatedEmbed],
-      components: [buildTicketControls(interaction.user.id, false)]
-    }).catch(() => {});
-
-    return interaction.reply({ content: `تم استلام التذكرة بواسطة ${interaction.user}.` });
-  }
-
-  if (interaction.isButton() && interaction.customId === 'unclaim_ticket') {
-    const sellerRole = await resolveSellerRole(interaction.guild);
-    if (!isSellerOrAdmin(interaction, sellerRole)) {
-      return interaction.reply({
-        content: 'هذا الزر مخصص لرتبة **Seller** أو الإدارة فقط.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const currentClaimer = claimedTickets.get(interaction.channel.id);
-    if (!currentClaimer) {
-      return interaction.reply({ content: 'التذكرة غير مستلمة حالياً.', flags: MessageFlags.Ephemeral });
-    }
-
-    const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
-    if (currentClaimer !== interaction.user.id && !isAdmin) {
-      return interaction.reply({
-        content: `فقط المستلم <@${currentClaimer}> أو الإدارة يقدرون يلغون الاستلام.`,
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    claimedTickets.delete(interaction.channel.id);
-
-    const oldEmbed = interaction.message.embeds[0];
-    const updatedEmbed = EmbedBuilder.from(oldEmbed || new EmbedBuilder())
-      .setDescription(
-        `تم إلغاء استلام التذكرة وعادت متاحة لرتبة **Seller**.\n\n` +
-        `• الحالة: **بانتظار الاستلام**\n` +
-        `• اضغط على **استلام التذكرة** لبدء الخدمة.`
-      );
-
-    await interaction.message.edit({
-      embeds: [updatedEmbed],
-      components: [buildTicketControls(null, false)]
-    }).catch(() => {});
-
-    return interaction.reply({ content: `تم إلغاء استلام التذكرة بواسطة ${interaction.user}.` });
-  }
-
-  if (interaction.isButton() && interaction.customId === 'rename_ticket') {
-    const sellerRole = await resolveSellerRole(interaction.guild);
-    if (!isSellerOrAdmin(interaction, sellerRole)) {
-      return interaction.reply({
-        content: 'هذا الزر مخصص لرتبة **Seller** أو الإدارة فقط.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const modal = new ModalBuilder()
-      .setCustomId('rename_ticket_modal')
-      .setTitle('تغيير اسم التذكرة');
-
-    const input = new TextInputBuilder()
-      .setCustomId('new_ticket_name')
-      .setLabel('الاسم الجديد للتذكرة (إنجليزي/أرقام)')
-      .setStyle(TextInputStyle.Short)
-      .setPlaceholder('مثال: nitro-order-ahmed')
-      .setRequired(true)
-      .setMaxLength(90);
-
-    modal.addComponents(new ActionRowBuilder().addComponents(input));
-    return interaction.showModal(modal);
-  }
-
-  if (interaction.isModalSubmit() && interaction.customId === 'rename_ticket_modal') {
-    const sellerRole = await resolveSellerRole(interaction.guild);
-    if (!isSellerOrAdmin(interaction, sellerRole)) {
-      return interaction.reply({
-        content: 'هذا الإجراء مخصص لرتبة **Seller** أو الإدارة فقط.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const rawName = interaction.fields.getTextInputValue('new_ticket_name');
-    const cleanName = sanitizeChannelName(rawName, '');
-    if (!cleanName) {
-      return interaction.reply({
-        content: 'الاسم غير صالح، استخدم أحرف إنجليزية وأرقام أو شرطة (-).',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    try {
-      await interaction.channel.setName(cleanName);
-      return interaction.reply({ content: `تم تغيير اسم التذكرة إلى \`${cleanName}\`.` });
-    } catch (err) {
-      console.error(err);
-      return interaction.reply({
-        content: 'تعذر تغيير اسم الروم، تأكد من صلاحية Manage Channels.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-  }
-
-  if (interaction.isButton() && interaction.customId === 'close_ticket') {
-    const sellerRole = await resolveSellerRole(interaction.guild);
-    if (!isSellerOrAdmin(interaction, sellerRole)) {
-      return interaction.reply({
-        content: 'إغلاق التذكرة مخصص لرتبة **Seller** أو الإدارة فقط.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const channel = interaction.channel;
-    if (!channel || !channel.deletable) {
-      return interaction.reply({
-        content: 'ما أقدر أحذف هذا الروم، تأكد من صلاحيات البوت.',
-        flags: MessageFlags.Ephemeral
-      });
-    }
-
-    const currentClaimer = claimedTickets.get(channel.id) || null;
-    claimedTickets.delete(channel.id);
-
-    await interaction.message.edit({
-      components: [buildTicketControls(currentClaimer, true)]
-    }).catch(() => {});
-
-    await interaction.reply({ content: 'سيتم إغلاق وحذف التذكرة خلال 5 ثوانٍ...' });
-    setTimeout(() => {
-      channel.delete().catch(() => {});
-    }, 5000);
   }
 });
 
