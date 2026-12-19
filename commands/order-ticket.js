@@ -33,31 +33,31 @@ module.exports = {
       .addOptions(
         {
           label: 'منتجات الديسكورد',
-          description: 'فتح تذكرة لمنتجات الديسكورد',
+          description: 'بوستات، نيترو، حسابات وخدمات دسكورد المتنوعة',
           value: 'discord_products',
           emoji:{ id: '1583908390235541684', name: 'discord_products', animated: true }
         },
         {
           label: 'الاشتراكات',
-          description: 'فتح تذكرة للاشتراكات',
+          description: 'تفعيل وشراء اشتراكات رقمية، برامج ومنصات مضمونة',
           value: 'subscriptions',
           emoji:{ id: '1583909596479619232', name: 'subscriptions', animated: false }
         },
         {
           label: 'للصرف',
-          description: 'فتح تذكرة لعمليات الصرف',
+          description: 'تحويل وصرف العملات والرصيد الرقمي بأسرع وقت',
           value: 'exchange',
           emoji:{ id: '1583909781515804722', name: 'exchange', animated: false }
         },
         {
           label: 'الدعم الفني والاستفسار',
-          description: 'استفسار أو مساعدة بخصوص الطلبات',
+          description: 'أسئلة عامة، طلبات خاصة أو رفع شكوى للإدارة',
           value: 'support',
           emoji:{ id: '1583909887107272938', name: 'support', animated: true }
         },
         {
           label: 'تحديث القائمة',
-          description: 'إعادة ضبط اختيار القائمة',
+          description: 'إعادة تعيين التحديد لاختيار قسم جديد',
           value: 'reset_menu',
           emoji:{ id: '1583910296798367824', name: 'refresh', animated: false }
         }
