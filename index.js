@@ -17,14 +17,17 @@ const {
   TextInputStyle,
   ChannelType,
   PermissionsBitField,
+  AttachmentBuilder,
   MessageFlags
 } = require('discord.js');
 
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
+const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '';
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
 const TAX_EMOJI_ID = '1583970404094054461';
+const WELCOME_EMOJI_ID = '1583989129882902709';
 
 const AUTO_BANNER_URL =
   process.env.AUTO_BANNER_URL ||
@@ -61,8 +64,7 @@ const AUTO_BANNER_CHANNEL_IDS = new Set([
 const REPOST_WEBHOOK_CHANNEL_IDS = new Set([
   '1583608410417664174',
   '1583962532497072249',
-  '1583963090909790351',
-  '1583608482140262420'
+  '1583963090909790351'
 ]);
 
 const SECTIONS = {
@@ -118,6 +120,7 @@ const SECTIONS = {
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent
   ],
@@ -136,11 +139,20 @@ function rtl(text) {
   return `\u200F${String(text || '')}`;
 }
 
-function getTaxEmoji() {
-  const cached = client.emojis.cache.get(TAX_EMOJI_ID);
-  const name = cached?.name || 'tax';
+function formatCustomEmoji(emojiId, fallbackName = 'emoji') {
+  if (!emojiId) return '';
+  const cached = client.emojis.cache.get(emojiId);
+  const name = cached?.name || fallbackName;
   const animated = cached?.animated ? 'a' : '';
-  return `<${animated}:${name}:${TAX_EMOJI_ID}>`;
+  return `<${animated}:${name}:${emojiId}>`;
+}
+
+function getTaxEmoji() {
+  return formatCustomEmoji(TAX_EMOJI_ID, 'tax');
+}
+
+function getWelcomeEmoji() {
+  return formatCustomEmoji(WELCOME_EMOJI_ID, 'spark');
 }
 
 function parseTaxAmount(raw) {
@@ -349,7 +361,7 @@ function buildPageEmbedsFromEntries(entries, events, deletions, meta, imageUrls)
     rtl(`📌 **القسم:** ${meta.sectionLabel}`),
     rtl(`👤 **صاحب التذكرة:** <@${meta.ownerId}>`),
     rtl(`🔒 **أغلقها:** <@${meta.closedById}>`),
-    rtl(`📝 **السبب:** ${meta.reason || 'بدون سبب'}`),
+    rtl(`📝 **السبب:** ${meta.reason}`),
     rtl(`💬 **الرسائل:** ${entries.length} | 🖼 **الصور:** ${imageUrls.length} | 🗑 **المحذوفة:** ${deletions.length}`)
   ].join('\n');
 
@@ -608,6 +620,32 @@ async function createTicketChannel(guild, user, choice, parentId = null, referen
   return ticketChannel;
 }
 
+async function sendTranscriptToOwnerDM(ownerId, meta, transcript) {
+  const ownerUser = await client.users.fetch(ownerId).catch(() => null);
+  if (!ownerUser) return false;
+
+  const dmSummary = new EmbedBuilder()
+    .setColor(0x1D6FE5)
+    .setTitle(`تم إغلاق تذكرتك • ${meta.channelName}`)
+    .addFields(
+      { name: 'القسم', value: meta.sectionLabel, inline: true },
+      { name: 'أغلقها', value: `<@${meta.closedById}>`, inline: true },
+      { name: 'السبب', value: meta.reason, inline: false }
+    )
+    .setFooter({ text: 'نظام التذاكر • TM MARKET' })
+    .setTimestamp();
+
+  try {
+    await ownerUser.send({ embeds: [dmSummary] });
+    for (const emb of (transcript.pageEmbeds || []).slice(0, 5)) {
+      await ownerUser.send({ embeds: [emb] });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function closeAndLogTicket(interaction, reason) {
   const channel = interaction.channel;
   if (!channel || !channel.isTextBased()) {
@@ -626,7 +664,7 @@ async function closeAndLogTicket(interaction, reason) {
   claimedTickets.delete(channel.id);
   lockedTickets.delete(channel.id);
 
-  recordTicketEvent(channel.id, `تم إغلاق التذكرة بواسطة <@${interaction.user.id}> — السبب: ${reason || 'بدون سبب'}.`);
+  recordTicketEvent(channel.id, `تم إغلاق التذكرة بواسطة <@${interaction.user.id}> — السبب: ${reason}.`);
 
   const fetched = await channel.messages.fetch({ limit: 100 }).catch(() => new Map());
   const sectionKey = sectionMatch?.[1] || 'support';
@@ -655,6 +693,8 @@ async function closeAndLogTicket(interaction, reason) {
   );
   liveTickets.delete(channel.id);
 
+  await sendTranscriptToOwnerDM(ownerId, meta, transcript);
+
   const logChannel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
   if (logChannel?.isTextBased()) {
     const summaryEmbed = new EmbedBuilder()
@@ -666,7 +706,7 @@ async function closeAndLogTicket(interaction, reason) {
         { name: 'أغلقها', value: `<@${interaction.user.id}>`, inline: true },
         { name: 'الرسائل', value: `${transcript.messageCount}`, inline: true },
         { name: 'الصور', value: `${transcript.imageUrls.length}`, inline: true },
-        { name: 'السبب', value: reason || 'بدون سبب', inline: false }
+        { name: 'السبب', value: reason, inline: false }
       )
       .setFooter({ text: 'نظام التذاكر • TM MARKET' })
       .setTimestamp();
@@ -690,7 +730,7 @@ async function closeAndLogTicket(interaction, reason) {
     });
   }
 
-  await interaction.reply({ content: 'سيتم إغلاق التذكرة وإرسال اللوق...' });
+  await interaction.reply({ content: 'سيتم إغلاق التذكرة وإرسال السجل لصاحب التذكرة واللوق...' });
   setTimeout(() => channel.delete().catch(() => {}), 2000);
 }
 
@@ -703,6 +743,50 @@ async function getOrCreateChannelWebhook(channel) {
     avatar: client.user.displayAvatarURL()
   });
 }
+
+function safeFileName(name, index) {
+  const cleaned = String(name || `attachment_${index + 1}.png`)
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .slice(0, 100);
+  return cleaned || `attachment_${index + 1}.png`;
+}
+
+async function downloadAttachmentsAsFiles(attachments) {
+  if (typeof fetch !== 'function') return [];
+  const files = [];
+  let idx = 0;
+
+  for (const att of attachments.values()) {
+    idx += 1;
+    if (!att?.url) continue;
+    try {
+      const response = await fetch(att.url);
+      if (!response.ok) continue;
+      const arrayBuffer = await response.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      if (!buffer.length) continue;
+      files.push(new AttachmentBuilder(buffer, { name: safeFileName(att.name, idx) }));
+    } catch {
+      // تجاهل المرفق إذا تعذر تحميله
+    }
+  }
+  return files;
+}
+
+client.on('guildMemberAdd', async (member) => {
+  try {
+    if (!WELCOME_CHANNEL_ID) return;
+    const channel = await member.guild.channels.fetch(WELCOME_CHANNEL_ID).catch(() => null);
+    if (!channel?.isTextBased()) return;
+
+    const emoji = getWelcomeEmoji();
+    await channel.send({
+      content: `نورت **TM MARKET** <@${member.id}> ${emoji}`
+    });
+  } catch (err) {
+    console.error('Welcome handler error:', err);
+  }
+});
 
 client.on('messageCreate', async (message) => {
   try {
@@ -725,18 +809,21 @@ client.on('messageCreate', async (message) => {
       }
     }
 
-    // 2) رومات إعادة النشر باسم وصورة العضو عبر Webhook
+    // 2) رومات إعادة النشر باسم وصورة العضو عبر Webhook مع كامل المرفقات والصور
     if (REPOST_WEBHOOK_CHANNEL_IDS.has(message.channel.id)) {
       const hook = await getOrCreateChannelWebhook(message.channel);
-      const attachmentLinks = [...message.attachments.values()].map((a) => a.url);
-      const combinedContent = [message.content, ...attachmentLinks].filter(Boolean).join('\n') || undefined;
+      const files = await downloadAttachmentsAsFiles(message.attachments);
 
       const payload = {
-        content: combinedContent,
+        content: message.content || undefined,
         username: message.member?.displayName || message.author.username,
         avatarURL: message.author.displayAvatarURL({ extension: 'png', size: 256 }),
         allowedMentions: { parse: ['users', 'roles'] }
       };
+
+      if (files.length) {
+        payload.files = files;
+      }
 
       if (ORDER_BUTTON_URL) {
         payload.components = [
@@ -1134,9 +1221,9 @@ client.on('interactionCreate', async (interaction) => {
 
         const reasonInput = new TextInputBuilder()
           .setCustomId('close_reason')
-          .setLabel('سبب الإغلاق')
+          .setLabel('سبب الإغلاق (إجباري)')
           .setStyle(TextInputStyle.Short)
-          .setRequired(false)
+          .setRequired(true)
           .setPlaceholder('اكتب سبب الإغلاق ثم اضغط Enter');
 
         modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
@@ -1223,7 +1310,15 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      const reason = interaction.fields.getTextInputValue('close_reason')?.trim() || 'بدون سبب';
+      const reason = interaction.fields.getTextInputValue('close_reason')?.trim();
+      if (!reason) {
+        await interaction.reply({
+          content: 'كتابة سبب الإغلاق إجبارية.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
       await closeAndLogTicket(interaction, reason);
     }
   } catch (err) {
