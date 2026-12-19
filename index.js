@@ -77,11 +77,7 @@ client.on('messageCreate', async message => {
 
   const totalWithTax = Math.ceil((amount * 20) / 19);
 
-  const embed = new EmbedBuilder()
-    .setColor(0x5865F2)
-    .setDescription(`💰 Your Tax: \`${totalWithTax}\``);
-
-  await message.reply({ embeds: [embed] });
+  await message.reply(`your tax ${totalWithTax}`);
 });
 
 client.on('interactionCreate', async interaction => {
