@@ -43,9 +43,7 @@ const AUTO_BANNER_CHANNEL_IDS = new Set([
   '1583607964240183437',
   '1583594118955929671',
   '1583608002420932789',
-  '1583691518592421888',
   '1583714092609441883',
-  '1583691518592421888',
   '1583608447574999142',
   '1583608482140262420',
   '1583608517665755236',
@@ -795,6 +793,10 @@ client.on('guildMemberAdd', async (member) => {
     await channel.send({
       content: `نورت **TM MARKET** <@${member.id}> ${emoji}`
     });
+
+    if (AUTO_BANNER_URL) {
+      await channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+    }
   } catch (err) {
     console.error('Welcome handler error:', err);
   }
@@ -804,7 +806,6 @@ client.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author?.bot || message.webhookId) return;
 
-    // 1) حساب الضرائب التلقائي في الروم المحدد فقط بالصيغة المطلوبة
     if (TAX_CHANNEL_IDS.has(message.channel.id)) {
       const amount = parseTaxAmount(message.content);
       if (amount !== null) {
@@ -821,7 +822,6 @@ client.on('messageCreate', async (message) => {
       }
     }
 
-    // 2) رومات إعادة النشر باسم وصورة العضو عبر Webhook مع كامل المرفقات والصور
     if (REPOST_WEBHOOK_CHANNEL_IDS.has(message.channel.id)) {
       const hook = await getOrCreateChannelWebhook(message.channel);
       const { files, fallbackUrls } = await downloadAttachmentsAsFiles(message.attachments);
@@ -858,7 +858,6 @@ client.on('messageCreate', async (message) => {
       return;
     }
 
-    // 3) رومات إرسال الصورة الدائمة بعد كل رسالة
     if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
       const lastSent = autoBannerCooldown.get(message.channel.id) || 0;
       if (Date.now() - lastSent < 1200) return;
