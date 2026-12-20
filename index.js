@@ -24,6 +24,7 @@ const {
 const LOG_CHANNEL_ID = process.env.TICKET_LOG_CHANNEL_ID || '1583943883728101438';
 const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '1583691518592421888';
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
+const AUTO_JOIN_ROLE_ID = process.env.AUTO_JOIN_ROLE_ID || '1584006980459176098';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
 
 const TAX_EMOJI_ID = '1583970404094054461';
@@ -783,8 +784,42 @@ async function downloadAttachmentsAsFiles(attachments) {
   return { files, fallbackUrls };
 }
 
+async function sendBannerToChannel(channel) {
+  if (!AUTO_BANNER_URL || !channel?.isTextBased()) return;
+
+  if (typeof fetch === 'function') {
+    try {
+      const response = await fetch(AUTO_BANNER_URL);
+      if (response.ok) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length) {
+          const extMatch = AUTO_BANNER_URL.match(/\.(png|jpe?g|gif|webp)(?:[?#]|$)/i);
+          const fileName = `banner.${extMatch ? extMatch[1].toLowerCase() : 'webp'}`;
+          await channel.send({ files: [new AttachmentBuilder(buffer, { name: fileName })] });
+          return;
+        }
+      }
+    } catch {
+      // Fall back to direct URL below
+    }
+  }
+
+  await channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+}
+
 client.on('guildMemberAdd', async (member) => {
   try {
+    if (AUTO_JOIN_ROLE_ID) {
+      const role =
+        member.guild.roles.cache.get(AUTO_JOIN_ROLE_ID) ||
+        (await member.guild.roles.fetch(AUTO_JOIN_ROLE_ID).catch(() => null));
+      if (role) {
+        await member.roles.add(role).catch((err) => {
+          console.error('Failed to assign auto join role:', err);
+        });
+      }
+    }
+
     if (!WELCOME_CHANNEL_ID) return;
     const channel = await member.guild.channels.fetch(WELCOME_CHANNEL_ID).catch(() => null);
     if (!channel?.isTextBased()) return;
@@ -794,9 +829,7 @@ client.on('guildMemberAdd', async (member) => {
       content: `نورت **TM MARKET** <@${member.id}> ${emoji}`
     });
 
-    if (AUTO_BANNER_URL) {
-      await channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
-    }
+    await sendBannerToChannel(channel);
   } catch (err) {
     console.error('Welcome handler error:', err);
   }
@@ -815,8 +848,8 @@ client.on('messageCreate', async (message) => {
 
         await message.reply({ content: `> ${emoji} your tax \`${total}\`` }).catch(() => {});
 
-        if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
-          await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+        if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id)) {
+          await sendBannerToChannel(message.channel);
         }
         return;
       }
@@ -852,8 +885,8 @@ client.on('messageCreate', async (message) => {
       await message.delete().catch(() => {});
       await hook.send(payload);
 
-      if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
-        await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+      if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id)) {
+        await sendBannerToChannel(message.channel);
       }
       return;
     }
@@ -863,7 +896,7 @@ client.on('messageCreate', async (message) => {
       if (Date.now() - lastSent < 1200) return;
       autoBannerCooldown.set(message.channel.id, Date.now());
 
-      await message.channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+      await sendBannerToChannel(message.channel);
     }
   } catch (err) {
     console.error('Auto channel handler error:', err);
