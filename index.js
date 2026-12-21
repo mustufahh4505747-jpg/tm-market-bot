@@ -26,6 +26,7 @@ const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID || '158369151859242188
 const REQUIRED_STAFF_ROLE_ID = '1583693451700998164';
 const AUTO_JOIN_ROLE_ID = process.env.AUTO_JOIN_ROLE_ID || '1584006980459176098';
 const LOGS_DIR = path.join(__dirname, 'ticket_logs');
+const LOCAL_BANNER_PATH = path.join(__dirname, 'tmmm.webp');
 
 const TAX_EMOJI_ID = '1583970404094054461';
 const WELCOME_EMOJI_ID = '1583989129882902709';
@@ -792,16 +793,31 @@ async function downloadAttachmentsAsFiles(attachments) {
 }
 
 async function sendBannerToChannel(channel) {
-  if (!AUTO_BANNER_URL || !channel?.isTextBased()) return;
+  if (!channel?.isTextBased()) return;
+
+  if (fs.existsSync(LOCAL_BANNER_PATH)) {
+    try {
+      const buffer = await fsp.readFile(LOCAL_BANNER_PATH);
+      if (buffer.length > 100) {
+        await channel.send({ files: [new AttachmentBuilder(buffer, { name: 'tmmm.webp' })] });
+        return;
+      }
+    } catch {
+      // Fall back to remote URL below
+    }
+  }
+
+  const bannerUrl = (process.env.AUTO_BANNER_URL || AUTO_BANNER_URL || '').trim();
+  if (!bannerUrl) return;
 
   if (typeof fetch === 'function') {
     try {
-      const response = await fetch(AUTO_BANNER_URL);
+      const response = await fetch(bannerUrl);
       if (response.ok) {
         const buffer = Buffer.from(await response.arrayBuffer());
-        if (buffer.length) {
-          const extMatch = AUTO_BANNER_URL.match(/\.(png|jpe?g|gif|webp)(?:[?#]|$)/i);
-          const fileName = `banner.${extMatch ? extMatch[1].toLowerCase() : 'webp'}`;
+        if (buffer.length > 100) {
+          const extMatch = bannerUrl.match(/\.(png|jpe?g|gif|webp)(?:[?#]|$)/i);
+          const fileName = `tmmm.${extMatch ? extMatch[1].toLowerCase() : 'webp'}`;
           await channel.send({ files: [new AttachmentBuilder(buffer, { name: fileName })] });
           return;
         }
@@ -811,7 +827,7 @@ async function sendBannerToChannel(channel) {
     }
   }
 
-  await channel.send({ files: [AUTO_BANNER_URL] }).catch(() => {});
+  await channel.send({ files: [bannerUrl] }).catch(() => {});
 }
 
 client.on('guildMemberAdd', async (member) => {
@@ -898,7 +914,7 @@ client.on('messageCreate', async (message) => {
       return;
     }
 
-    if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id) && AUTO_BANNER_URL) {
+    if (AUTO_BANNER_CHANNEL_IDS.has(message.channel.id)) {
       const lastSent = autoBannerCooldown.get(message.channel.id) || 0;
       if (Date.now() - lastSent < 1200) return;
       autoBannerCooldown.set(message.channel.id, Date.now());
@@ -1031,9 +1047,227 @@ client.on('interactionCreate', async (interaction) => {
           return;
         }
 
+        entry.page = 0;
         const navRow = new ActionRowBuilder().addComponents(
           new ButtonBuilder()
             .setCustomId(`tm_log_page:${transcriptId}:prev`)
             .setLabel('السابق')
+            .setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:next`)
+            .setLabel('التالي')
             .setStyle(ButtonStyle.Secondary)
         );
+
+        await interaction.reply({
+          embeds: [entry.pageEmbeds[0]],
+          components: [navRow],
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (interaction.customId.startsWith('tm_log_page:')) {
+        const [, transcriptId, dir] = interaction.customId.split(':');
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry) {
+          await interaction.reply({ content: 'انتهت صلاحية هذا السجل.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        if (dir === 'next') {
+          entry.page = (entry.page + 1) % entry.pageEmbeds.length;
+        } else {
+          entry.page = (entry.page - 1 + entry.pageEmbeds.length) % entry.pageEmbeds.length;
+        }
+
+        const navRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:prev`)
+            .setLabel('السابق')
+            .setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder()
+            .setCustomId(`tm_log_page:${transcriptId}:next`)
+            .setLabel('التالي')
+            .setStyle(ButtonStyle.Secondary)
+        );
+
+        await interaction.update({
+          embeds: [entry.pageEmbeds[entry.page]],
+          components: [navRow]
+        });
+        return;
+      }
+
+      if (interaction.customId.startsWith('tm_reopen_ticket:')) {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({
+            content: 'فتح التذكرة مخصص للإدارة فقط.',
+            flags: MessageFlags.Ephemeral
+          });
+          return;
+        }
+
+        const transcriptId = interaction.customId.slice('tm_reopen_ticket:'.length);
+        const entry = await loadTranscriptEntry(transcriptId);
+        if (!entry?.meta) {
+          await interaction.reply({ content: 'تعذر العثور على بيانات التذكرة.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const owner = await interaction.guild.members.fetch(entry.meta.ownerId).catch(() => null);
+        const targetUser = owner?.user || interaction.user;
+        const parentId = process.env.TICKET_CATEGORY_ID || null;
+        const reopened = await createTicketChannel(
+          interaction.guild,
+          targetUser,
+          entry.meta.sectionKey || 'support',
+          parentId,
+          `تمت إعادة فتح هذه التذكرة بناءً على السجل السابق: \`${entry.meta.channelName}\`.`
+        );
+
+        await interaction.reply({
+          content: `تمت إعادة فتح التذكرة: <#${reopened.id}>`,
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (interaction.customId === 'tm_claim_ticket') {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({ content: 'الاستلام مخصص لفريق العمل فقط.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        claimedTickets.set(interaction.channel.id, interaction.user.id);
+        recordTicketEvent(interaction.channel.id, `تم استلام التذكرة بواسطة <@${interaction.user.id}>.`);
+        await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
+        await interaction.reply({ content: `تم استلام التذكرة بواسطة <@${interaction.user.id}>.` });
+        return;
+      }
+
+      if (interaction.customId === 'tm_unclaim_ticket') {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({ content: 'إلغاء الاستلام مخصص لفريق العمل فقط.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        claimedTickets.delete(interaction.channel.id);
+        recordTicketEvent(interaction.channel.id, `تم إلغاء استلام التذكرة بواسطة <@${interaction.user.id}>.`);
+        await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
+        await interaction.reply({ content: 'تم إلغاء استلام التذكرة.' });
+        return;
+      }
+
+      if (interaction.customId === 'tm_lock_ticket') {
+        if (!(await isStaff(interaction))) {
+          await interaction.reply({ content: 'قفل/فتح التذكرة مخصص لفريق العمل فقط.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        const topic = interaction.channel.topic || '';
+        const ownerMatch = topic.match(/owner:(\d+)/);
+        const ownerId = ownerMatch?.[1];
+        const isLocked = lockedTickets.has(interaction.channel.id);
+
+        if (isLocked) {
+          lockedTickets.delete(interaction.channel.id);
+          if (ownerId) {
+            await interaction.channel.permissionOverwrites.edit(ownerId, { SendMessages: true }).catch(() => {});
+          }
+          recordTicketEvent(interaction.channel.id, `تم فتح التذكرة بواسطة <@${interaction.user.id}>.`);
+          await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
+          await interaction.reply({ content: 'تم فتح التذكرة.' });
+        } else {
+          lockedTickets.add(interaction.channel.id);
+          if (ownerId) {
+            await interaction.channel.permissionOverwrites.edit(ownerId, { SendMessages: false }).catch(() => {});
+          }
+          recordTicketEvent(interaction.channel.id, `تم إغلاق التذكرة مؤقتاً بواسطة <@${interaction.user.id}>.`);
+          await updateTicketStatusEmbed(interaction.message, interaction.channel.id);
+          await interaction.reply({ content: 'تم قفل التذكرة.' });
+        }
+        return;
+      }
+
+      if (interaction.customId === 'tm_rename_ticket_modal') {
+        const modal = new ModalBuilder()
+          .setCustomId('tm_rename_ticket_submit')
+          .setTitle('إعادة تسمية التذكرة');
+        const input = new TextInputBuilder()
+          .setCustomId('new_name')
+          .setLabel('الاسم الجديد للتذكرة')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.customId === 'tm_add_member_modal') {
+        const modal = new ModalBuilder()
+          .setCustomId('tm_add_member_submit')
+          .setTitle('إضافة عضو للتذكرة');
+        const input = new TextInputBuilder()
+          .setCustomId('member_id')
+          .setLabel('آيدي العضو (User ID)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.customId === 'tm_close_ticket_modal') {
+        const modal = new ModalBuilder()
+          .setCustomId('tm_close_ticket_submit')
+          .setTitle('إغلاق التذكرة مع سبب');
+        const input = new TextInputBuilder()
+          .setCustomId('close_reason')
+          .setLabel('سبب الإغلاق')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(false);
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        await interaction.showModal(modal);
+        return;
+      }
+    }
+
+    if (interaction.isModalSubmit()) {
+      if (interaction.customId === 'tm_rename_ticket_submit') {
+        const rawName = interaction.fields.getTextInputValue('new_name');
+        const safeName = sanitizeChannelName(rawName, interaction.channel.name);
+        await interaction.channel.setName(safeName).catch(() => {});
+        recordTicketEvent(interaction.channel.id, `تم تغيير اسم التذكرة إلى ${safeName} بواسطة <@${interaction.user.id}>.`);
+        await interaction.reply({ content: `تم تغيير اسم التذكرة إلى \`${safeName}\`.`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (interaction.customId === 'tm_add_member_submit') {
+        const memberId = interaction.fields.getTextInputValue('member_id').trim();
+        const target = await interaction.guild.members.fetch(memberId).catch(() => null);
+        if (!target) {
+          await interaction.reply({ content: 'لم يتم العثور على العضو.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        await interaction.channel.permissionOverwrites
+          .edit(target.id, {
+            ViewChannel: true,
+            SendMessages: true,
+            ReadMessageHistory: true,
+            AttachFiles: true
+          })
+          .catch(() => {});
+        recordTicketEvent(interaction.channel.id, `تمت إضافة <@${target.id}> إلى التذكرة بواسطة <@${interaction.user.id}>.`);
+        await interaction.reply({ content: `تمت إضافة <@${target.id}> إلى التذكرة.` });
+        return;
+      }
+
+      if (interaction.customId === 'tm_close_ticket_submit') {
+        const reason = interaction.fields.getTextInputValue('close_reason')?.trim() || 'لم يتم تحديد سبب';
+        await closeAndLogTicket(interaction, reason);
+      }
+    }
+  } catch (err) {
+    console.error('Interaction handler error:', err);
+  }
+});
+
+client.login(process.env.DISCORD_TOKEN);
